@@ -38,6 +38,14 @@ class _BlockTifffile(MetaPathFinder):
 if os.environ.get("RPS7200_NO_TIFFFILE"):
     sys.modules.pop("tifffile", None)
     sys.meta_path.insert(0, _BlockTifffile())
+    # And in every subprocess a test starts: the finder above lives in this
+    # process only, so `tools/library.py verify` run from a test still had
+    # tifffile, read the built-in writer's uncompressed TIFFs, and called a
+    # freshly filed entry "still plain". See `without_tifffile/tifffile.py`.
+    _stub = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         "without_tifffile")
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        p for p in (_stub, os.environ.get("PYTHONPATH")) if p)
 
 
 # ---------------------------------------------------------------------------

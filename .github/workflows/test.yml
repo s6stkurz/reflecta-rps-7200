@@ -20,10 +20,14 @@ jobs:
   suite:
     name: ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # The whole suite takes 3-12 minutes. A test that hangs instead of failing
-    # -- a retry loop that never ends, as one did on Windows only -- otherwise
-    # holds the runner for the default six hours and reports nothing.
-    timeout-minutes: 40
+    # A test that hangs instead of failing -- a retry loop that never ends, as
+    # one did on Windows only -- otherwise holds the runner for the default
+    # six hours and reports nothing. Each test step has its own limit below;
+    # this one is their sum plus setup. It was 40 for the whole job until the
+    # suite outgrew it: in October 2026 Windows took 24 minutes for the first
+    # pass and 16 for the second, and the job was cancelled after the second
+    # had finished, its result never reported.
+    timeout-minutes: 80
     strategy:
       # One platform failing should not hide the other two: the whole point is
       # seeing which of them disagrees.
@@ -57,9 +61,11 @@ jobs:
       # A display, so the window is really built rather than skipped. The other
       # two runners have one of their own.
       - name: Tests
+        timeout-minutes: 35
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test
 
       - name: Tests without tifffile
+        timeout-minutes: 35
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test-no-tifffile
 
 # Deliberately not run here: `reconstruct` and `verify`. Both read `library/`,

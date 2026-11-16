@@ -1192,8 +1192,11 @@ def test_a_roll_stopped_by_a_frame_it_could_not_file_says_so(tmp_path,
     stopped = _manifest_of(tmp_path, "refused")["stopped"]
     # After frame 1 or 2, whichever the writer's answer beat.
     # Named as its result is (B3-T1): its frame, or that frame's prescan.
+    # The frame's own label says RGBI: the roll takes infrared. Only ever
+    # reached when the frame's refusal beats its prescan's, which a loaded
+    # host makes happen, and the pattern said RGB and failed there.
     assert re.match(r"stopped after frame [12]: frame 1( prescan| · 600 dpi "
-                    r"RGB) could not be filed", stopped), stopped
+                    r"RGBI?) could not be filed", stopped), stopped
     assert "No space left" in stopped and "as asked" not in stopped
     unfiled = [e for e in kinds(events, "filing")
                if e.filing.outcome == session.NOT_FILED]
@@ -6761,7 +6764,10 @@ def test_compaction_at_close_waits_for_before_compact(tmp_path, monkeypatch):
                                extra=wait_for_readers)
     assert [step[0] for step in order] == ["before", "waited", "compact"]
     assert order[0][1:] == (True, True), "waited with the device open"
-    assert order[2][1] is True, "compacted before it waited"
+    # The entry has no raw bytes, only plain TIFFs, and only tifffile can
+    # deflate those: on a bare install there is nothing to compact, and the
+    # order above is what shows the wait came first.
+    assert order[2][1] is tiff._has_tifffile(), "compacted before it waited"
     assert not any(library.wants_compacting(p.parent)
                    for p in tmp_path.glob("*/scan.json")), "not compacted"
 
