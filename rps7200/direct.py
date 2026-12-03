@@ -4664,6 +4664,175 @@ class DirectScanner:
         return ColourPass(image, meta, self.last_pixels_raw,
                           self.capture_record())
 
+    # -- what metering does with a reading ---------------------------------
+    #
+    # The arithmetic that turns one reading of a probe's levels into the next
+    # scales, kept out of `auto_exposure` so that it has one home. The contact
+    # sheet (`rps7200.contact`) reads a walk's prescans and has to settle on
+    # exactly what metering would have: the same lock, the same timer ceilings
+    # and black-and-white caps, the same blue headroom and floor. Each is pure
+    # -- nothing here asks the device -- and `auto_exposure` calls them in the
+    # order it always did the same sums, so what it sends and what it logs have
+    # not changed. Not the loop around them (rounds, tolerance, the stop
+    # asked between probes), which is the scanner's alone.
+
+    @staticmethod
+    def metering_targets(count: int, target: float, infrared: bool,
+                         infrared_blue_headroom: float) -> list[float]:
+        """The level each of ``count`` channels is metered to.
+
+        ``target`` for all of them, except blue when an RGBI pass follows: it
+        comes back several times brighter there than in the RGB probe at the
+        same exposure, so the probe aims it lower by ``infrared_blue_headroom``
+        (:func:`blue_rgbi_headroom` for the film).
+        """
+        targets = [target] * count
+        if infrared and len(targets) > 2:
+            targets[2] = target / max(1.0, infrared_blue_headroom)
+        return targets
+
+    @staticmethod
+    def metering_step(
+        levels: Sequence[float],
+        scales: Sequence[float],
+        asked: Sequence[float],
+        targets: Sequence[float],
+        *,
+        target: float,
+        film: str,
+        locked: bool,
+        base_exposure: Sequence[int],
+    ) -> tuple[list[float], list[bool], float]:
+        """One proportional step from a probe's levels to the next scales.
+
+        ``levels`` are what the probe read, a fraction of full scale per
+        channel, taken at ``asked`` (what it was sent -- for a blue held at its
+        floor, the floor, not the lower value it wanted); ``scales`` are what
+        the loop wants so far, ``targets`` what each channel is aimed at and
+        ``target`` the visible channels' own, which a locked blue is held back
+        from. ``base_exposure`` is the device's, which the timer's ceilings
+        are counted against.
+
+        Returns ``(scales, limited, held)``: the new scales, which channels
+        reached a ceiling this step, and the one factor a locked group was
+        held back by (1.0 where it was not).
+        """
+        locked = bool(locked)
+        visible = list(levels)[:3]
+        ceilings = [
+            exposure_ceiling(film, c, base_exposure[c])
+            for c in range(len(scales))
+        ]
+        growth = []
+        for c, level in enumerate(levels):
+            if c >= len(scales):
+                break
+            # Locked: every visible channel moves by the one factor the
+            # brightest of them needs, so none clips and the proportions --
+            # the film's own cast -- survive. Infrared is metered alone.
+            measured = max(visible) if (locked and c < 3) else level
+            if measured <= 0.001:
+                growth.append(4.0)          # far too dark to measure
+            elif measured >= 0.999:
+                growth.append(0.25)         # clipped; back well off
+            else:
+                growth.append(targets[c] / measured)
+
+        # A locked film has to stay *locked* against the ceiling too. The
+        # per-channel clamp below cannot do that: the ceilings are not
+        # equal -- red's is x6.82 against x10.07 for green and blue,
+        # because its base exposure is higher -- so clamping each channel
+        # on its own silently pulls red 45% below the other two and puts a
+        # cast on exactly the films the lock exists to keep the cast of.
+        #
+        # So hold the whole group back by one factor instead, the tightest
+        # any of them needs. That under-exposes the scan rather than
+        # colouring it, and `limited` says it happened.
+        held = 1.0
+        if locked:
+            for c in range(min(3, len(growth))):
+                want = scales[c] * growth[c]
+                if want > ceilings[c] > 0:
+                    held = min(held, ceilings[c] / want)
+
+        out = list(scales)
+        limited = [False] * len(out)
+        for c in range(len(growth)):
+            if locked and c == 2 and len(growth) > 2:
+                # The group's own scale, held back by blue's share of the
+                # target -- not this round's growth on top of the last,
+                # which divided blue by its headroom again every round.
+                out[2] = out[1] * (targets[2] / target)
+                continue
+            # From what this probe was sent, which for a blue at its floor
+            # is the floor, not the lower value it wanted.
+            sent = out[c] if (locked and c < 3) else asked[c]
+            out[c] = sent * growth[c] * (held if (locked and c < 3) else 1.0)
+            # Bound by what the timer can actually hold, not by a
+            # guess. A fixed cap of 8x used to stop blue short: with film
+            # loaded the device's own blue exposure sits low (6506 in one
+            # scan), leaving room for 10x, and the cap -- not the hardware
+            # -- was what kept the blue record dark.
+            if out[c] > ceilings[c]:
+                limited[c] = True
+            out[c] = max(0.01, min(ceilings[c], out[c]))
+        if held < 1.0:
+            for c in range(min(3, len(growth))):
+                if abs(out[c] - ceilings[c]) < 1e-6:
+                    limited[c] = True
+        return out, limited, held
+
+    @staticmethod
+    def metering_floor(
+        scales: Sequence[float],
+        base_exposure: Sequence[int],
+        base_gain: int,
+        *,
+        target: float,
+        infrared: bool,
+    ) -> tuple[list[float], int | None, float | None, list[str]]:
+        """Blue held at the scanner's shortest exposure, its gain doing the rest.
+
+        Blue can be metered below the shortest exposure the scanner gives
+        it -- a blue slide scanned RGBI, held back by its headroom, asked for
+        1476 counts and got what ~3100 gives, a third of blue at the rail.
+        The exposure is set to the floor, where it truly goes, and the gain
+        takes the rest of the way down (:func:`blue_gain_for`), which it can
+        do because it acts before the rail. `scan()` writes it with the pass.
+
+        Returns ``(scales, blue_gain, blue_gain_short, notes)``: ``scales``
+        with blue at the floor where it had to be, the gain to write (None
+        where the exposure reaches), how far over its target blue still lands
+        at the lowest gain (None unless it does), and the lines
+        `auto_exposure` logs for it, in order.
+        """
+        out = list(scales)
+        blue_gain = None
+        blue_gain_short = None
+        notes: list[str] = []
+        if len(out) > 2 and len(base_exposure) > 2:
+            wanted = base_exposure[2] * out[2]
+            held_blue = blue_at_floor(base_exposure[2], out[2], base_gain)
+            if held_blue is not None:
+                out[2], blue_gain, achieved, factor = held_blue
+                notes.append(
+                    f"  blue wanted {wanted:.0f} counts, under the scanner's "
+                    f"shortest of ~{BLUE_EXPOSURE_FLOOR}: exposure held there "
+                    f"and blue's gain {base_gain} -> {blue_gain} "
+                    f"(x{achieved:.2f} of the x{factor:.2f} wanted)"
+                )
+                if achieved > factor * (1 + OVER_TARGET_TOLERANCE / target):
+                    blue_gain_short = round(achieved / factor, 3)
+                    notes.append(
+                        f"  note: blue still lands x{blue_gain_short:.2f} over "
+                        f"its target at the lowest gain"
+                        + ("; with infrared it will clip on this film -- "
+                           "its colour wants an RGB pass of its own "
+                           "(`colour_pass`)"
+                           if infrared else "")
+                    )
+        return out, blue_gain, blue_gain_short, notes
+
     def auto_exposure(
         self,
         target: float = EXPOSURE_TARGET,
@@ -4864,9 +5033,8 @@ class DirectScanner:
             # Blue's target is the one that moves: it comes back about 5x
             # brighter in an RGBI pass than in the RGB probe at the same
             # exposure, so a blue metered to fill the range here clips there.
-            targets = [target] * len(levels)
-            if infrared and len(targets) > 2:
-                targets[2] = target / max(1.0, infrared_blue_headroom)
+            targets = DirectScanner.metering_targets(
+                len(levels), target, infrared, infrared_blue_headroom)
 
             clipped = [level >= 0.999 for level in levels]
             probes.append({
@@ -4901,66 +5069,13 @@ class DirectScanner:
             if round_no >= rounds and not any(clipped):
                 break
 
-            visible = levels[:3]
-            ceilings = [
-                exposure_ceiling(film, c, base.exposure[c])
-                for c in range(len(scales))
-            ]
-            growth = []
-            for c, level in enumerate(levels):
-                if c >= len(scales):
-                    break
-                # Locked: every visible channel moves by the one factor the
-                # brightest of them needs, so none clips and the proportions --
-                # the film's own cast -- survive. Infrared is metered alone.
-                measured = max(visible) if (locked and c < 3) else level
-                if measured <= 0.001:
-                    growth.append(4.0)          # far too dark to measure
-                elif measured >= 0.999:
-                    growth.append(0.25)         # clipped; back well off
-                else:
-                    growth.append(targets[c] / measured)
-
-            # A locked film has to stay *locked* against the ceiling too. The
-            # per-channel clamp below cannot do that: the ceilings are not
-            # equal -- red's is x6.82 against x10.07 for green and blue,
-            # because its base exposure is higher -- so clamping each channel
-            # on its own silently pulls red 45% below the other two and puts a
-            # cast on exactly the films the lock exists to keep the cast of.
-            #
-            # So hold the whole group back by one factor instead, the tightest
-            # any of them needs. That under-exposes the scan rather than
-            # colouring it, and `limited` below says it happened.
-            held = 1.0
-            if locked:
-                for c in range(min(3, len(growth))):
-                    want = scales[c] * growth[c]
-                    if want > ceilings[c] > 0:
-                        held = min(held, ceilings[c] / want)
-
-            for c in range(len(growth)):
-                if locked and c == 2 and len(growth) > 2:
-                    # The group's own scale, held back by blue's share of the
-                    # target -- not this round's growth on top of the last,
-                    # which divided blue by its headroom again every round.
-                    scales[2] = scales[1] * (targets[2] / target)
-                    continue
-                # From what this probe was sent, which for a blue at its floor
-                # is the floor, not the lower value it wanted.
-                sent = scales[c] if (locked and c < 3) else asked[c]
-                scales[c] = sent * growth[c] * (held if (locked and c < 3) else 1.0)
-                # Bound by what the timer can actually hold, not by a
-                # guess. A fixed cap of 8x used to stop blue short: with film
-                # loaded the device's own blue exposure sits low (6506 in one
-                # scan), leaving room for 10x, and the cap -- not the hardware
-                # -- was what kept the blue record dark.
-                if scales[c] > ceilings[c]:
+            scales, limited_now, held = DirectScanner.metering_step(
+                levels, scales, asked, targets, target=target, film=film,
+                locked=locked, base_exposure=base.exposure)
+            for c, was_limited in enumerate(limited_now):
+                if was_limited:
                     limited[c] = True
-                scales[c] = max(0.01, min(ceilings[c], scales[c]))
             if held < 1.0:
-                for c in range(min(3, len(growth))):
-                    if abs(scales[c] - ceilings[c]) < 1e-6:
-                        limited[c] = True
                 self._log(
                     f"  locked metering held to x{held:.3f} of what it wanted, "
                     f"so R/G/B keep their proportions; the scan lands "
@@ -4975,30 +5090,15 @@ class DirectScanner:
         # The exposure is set to the floor, where it truly goes, and the gain
         # takes the rest of the way down (`blue_gain_for`), which it can do
         # because it acts before the rail. `scan()` writes it with the pass.
-        blue_gain = None
-        blue_gain_short = None
         base_gain = base.gain[2] if len(base.gain) > 2 else BLUE_GAIN_DEVICE
-        if len(scales) > 2 and len(base.exposure) > 2:
-            wanted = base.exposure[2] * scales[2]
-            held_blue = blue_at_floor(base.exposure[2], scales[2], base_gain)
-            if held_blue is not None:
-                scales[2], blue_gain, achieved, factor = held_blue
-                self._log(
-                    f"  blue wanted {wanted:.0f} counts, under the scanner's "
-                    f"shortest of ~{BLUE_EXPOSURE_FLOOR}: exposure held there "
-                    f"and blue's gain {base_gain} -> {blue_gain} "
-                    f"(x{achieved:.2f} of the x{factor:.2f} wanted)"
-                )
-                if achieved > factor * (1 + OVER_TARGET_TOLERANCE / target):
-                    blue_gain_short = round(achieved / factor, 3)
-                    self._log(
-                        f"  note: blue still lands x{blue_gain_short:.2f} over "
-                        f"its target at the lowest gain"
-                        + ("; with infrared it will clip on this film -- "
-                           "its colour wants an RGB pass of its own "
-                           "(`colour_pass`)"
-                           if infrared else "")
-                    )
+        # Through the class, not `self`: a stand-in that borrows this method
+        # (the demo's) need not carry the helpers.
+        scales, blue_gain, blue_gain_short, notes = (
+            DirectScanner.metering_floor(
+                scales, base.exposure, base_gain, target=target,
+                infrared=infrared))
+        for note in notes:
+            self._log(note)
 
         # Left for scan() to file with the entry. Metering is the one step whose
         # inputs are otherwise unrecoverable -- the probe is thrown away and only

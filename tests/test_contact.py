@@ -1,0 +1,523 @@
+"""The contact sheet's arithmetic: one exposure for a roll, predicted, judged
+and drawn -- all of it without a window or a device.
+
+What these hold is the part a person cannot see from the sheet: that the
+default exposure is what each rule says, that it is *metering's* arithmetic
+and not a copy of it, that the sliders move the right way on each kind of
+film, that a slider moves every frame alike, and that a red mark is where --
+and only where -- the verdict says.
+"""
+
+import numpy as np
+import pytest
+
+from conftest import settings
+from rps7200 import contact
+from rps7200.direct import (
+    BLUE_EXPOSURE_FLOOR,
+    BLUE_GAIN_DEVICE,
+    EXPOSURE_TARGET,
+    FILM_BW,
+    FILM_KODACHROME,
+    FILM_NEGATIVE,
+    FILM_POSITIVE,
+    DirectScanner,
+    blue_gain_response,
+    blue_rgbi_headroom,
+    exposure_ceiling,
+)
+
+BASE = DirectScanner.BASE_EXPOSURE
+
+
+def picture(levels, side=60):
+    """A prescan whose 99.5th percentile is ``levels`` per channel: a ramp,
+    so every value from dark to the peak is there, shuffled so that the
+    metering slice's inset takes an even share of it. Floats in 0..1."""
+    ramp = np.linspace(0.0, 1.0, side * side)
+    np.random.default_rng(7).shuffle(ramp)
+    ramp = ramp.reshape(side, side)
+    peak = np.asarray(levels, dtype=np.float64) / 0.995
+    return ramp[..., None] * peak
+
+
+def stats_of(levels, taken=(1.0, 1.0, 1.0)):
+    return contact.frame_stats(picture(levels), taken)
+
+
+# -- reading a prescan --------------------------------------------------------
+
+
+def test_the_level_is_metering_s_percentile_of_the_slice():
+    stats = stats_of((0.2, 0.3, 0.1))
+    assert stats.levels == pytest.approx((0.2, 0.3, 0.1), abs=0.01)
+
+
+def test_an_8_bit_array_is_read_by_its_own_top():
+    image = np.full((20, 20, 3), 51, dtype=np.uint8)          # 0.2 of 255
+    assert contact.frame_stats(image).levels == pytest.approx((0.2,) * 3)
+    wide = np.full((20, 20, 3), 13107, dtype=np.uint16)       # 0.2 of 65535
+    assert contact.frame_stats(wide).levels == pytest.approx((0.2,) * 3)
+
+
+def test_the_clipped_fraction_at_any_exposure_is_a_lookup():
+    stats = stats_of((0.4, 0.4, 0.4))
+    for factor in (0.5, 1.0, 2.0, 2.4, 3.0):
+        brute = float(np.mean(stats.values[0] * factor >= contact.RAIL))
+        assert stats.clipped(0, factor) == pytest.approx(brute, abs=1e-9)
+    assert stats.clipped(0, 1.0) == 0.0
+    assert stats.clipped(0, 3.0) > contact.OVER_CLIPPED
+
+
+def test_a_prescan_taken_at_another_scale_predicts_from_that_scale():
+    """The same film seen at x2 reads twice as high; predicting x4 from it is
+    a factor of two, and the same answer as from the x1 picture."""
+    at_one = stats_of((0.2, 0.2, 0.2))
+    at_two = stats_of((0.4, 0.4, 0.4), taken=(2.0, 2.0, 2.0))
+    assert at_two.level(0, 4.0 / 2.0) == pytest.approx(at_one.level(0, 4.0),
+                                                       abs=0.01)
+
+
+def test_a_picture_with_no_range_is_read_without_dividing_by_zero():
+    flat = np.zeros((30, 30, 3), dtype=np.uint8)
+    stats = contact.frame_stats(flat)
+    assert stats.levels == (0.0, 0.0, 0.0)
+    assert stats.clipped(0, 100.0) == 0.0
+    scales = contact.metered(stats, FILM_NEGATIVE, False)
+    assert all(np.isfinite(scales))
+    cuts = contact.display_cuts([stats], contact.scan_scales(
+        scales, contact.Common(), FILM_NEGATIVE, False))
+    assert np.all(cuts[:, 1] > cuts[:, 0])
+    exposure = contact.scan_scales(scales, contact.Common(), FILM_NEGATIVE,
+                                   False)
+    image = contact.render(contact.to_base(flat), exposure, cuts, True,
+                           contact.judge(stats, exposure))
+    assert image.dtype == np.uint8 and np.isfinite(image).all()
+
+
+def test_to_base_divides_by_the_scale_taken_and_can_shrink():
+    image = np.full((40, 60, 3), 0.4)
+    base = contact.to_base(image, (2.0, 2.0, 2.0))
+    assert base == pytest.approx(0.2)
+    small = contact.to_base(image, max_side=20)
+    assert max(small.shape[:2]) <= 20 and small.shape[2] == 3
+
+
+# -- the default exposure, by rule -------------------------------------------
+
+#: Dim to bright, all well inside the timer's ceilings: metered scales of
+#: 0.8 / level, so 5.33, 4.0, 2.67, 2.0, 1.6.
+SPREAD = (0.15, 0.20, 0.30, 0.40, 0.50)
+
+
+def spread_stats(levels=SPREAD):
+    return [stats_of((v, v, v)) for v in levels]
+
+
+def test_median_takes_the_middle_frame_in_log_space():
+    stats = spread_stats()
+    got = contact.default_scales(stats, FILM_NEGATIVE, False, "median")
+    assert got[0] == pytest.approx(0.8 / 0.30, rel=0.02)
+
+
+def test_mean_is_the_geometric_mean_in_log_space():
+    stats = spread_stats()
+    got = contact.default_scales(stats, FILM_NEGATIVE, False, "mean")
+    expected = float(np.exp(np.mean(np.log([0.8 / v for v in SPREAD]))))
+    assert got[1] == pytest.approx(expected, rel=0.02)
+
+
+def test_median_and_mean_differ_on_a_skewed_set():
+    skewed = spread_stats((0.30, 0.30, 0.30, 0.30, 0.05))
+    median = contact.default_scales(skewed, FILM_NEGATIVE, False, "median")
+    mean = contact.default_scales(skewed, FILM_NEGATIVE, False, "mean")
+    assert median[1] == pytest.approx(0.8 / 0.30, rel=0.02)
+    assert mean[1] > median[1] * 1.15
+
+
+def test_none_clip_is_the_exposure_of_the_frame_nearest_the_rail():
+    got = contact.default_scales(spread_stats(), FILM_NEGATIVE, False,
+                                 "none clip")
+    assert got[0] == pytest.approx(0.8 / 0.50, rel=0.02)
+
+
+def test_none_clip_marks_no_frame_over_and_median_does():
+    stats = spread_stats((0.15, 0.2, 0.3, 0.4, 0.8))
+    verdicts = {}
+    for rule in contact.RULES:
+        default = contact.default_scales(stats, FILM_NEGATIVE, False, rule)
+        exposure = contact.scan_scales(default, contact.Common(rule=rule),
+                                       FILM_NEGATIVE, False)
+        verdicts[rule] = [contact.judge(s, exposure).over for s in stats]
+    assert not any(verdicts["none clip"])
+    assert any(verdicts["median"])
+
+
+def test_an_unknown_rule_and_an_empty_roll_are_refused_in_words():
+    with pytest.raises(ValueError, match="unknown rule"):
+        contact.default_scales(spread_stats(), FILM_NEGATIVE, False, "best")
+    with pytest.raises(ValueError, match="no frames"):
+        contact.default_scales([], FILM_NEGATIVE, False, "median")
+
+
+@pytest.mark.parametrize("film", [FILM_POSITIVE, FILM_KODACHROME])
+@pytest.mark.parametrize("rule", contact.RULES)
+def test_a_locked_film_keeps_its_channels_together(film, rule):
+    """Each frame has its own cast; the roll's exposure may not take it off."""
+    stats = [stats_of((0.5, 0.3, 0.2)), stats_of((0.35, 0.45, 0.25)),
+             stats_of((0.2, 0.25, 0.4))]
+    got = contact.default_scales(stats, film, False, rule)
+    assert got[0] == got[1] == got[2]
+    with_infrared = contact.default_scales(stats, film, True, rule)
+    assert with_infrared[0] == with_infrared[1]
+    assert with_infrared[2] == pytest.approx(
+        with_infrared[1] / blue_rgbi_headroom(film), rel=1e-9)
+
+
+def test_a_negative_is_metered_per_channel():
+    got = contact.default_scales([stats_of((0.5, 0.3, 0.2))], FILM_NEGATIVE,
+                                 False, "median")
+    assert got[0] < got[1] < got[2]
+
+
+# -- metering's arithmetic is shared, not copied ------------------------------
+
+
+class ReadingScanner(DirectScanner):
+    """A scanner whose probe is a flat picture of a fixed transmission, so
+    `auto_exposure` meters from exactly the reading the sheet is given."""
+
+    def __init__(self, transmission, base):
+        self.verbose = False
+        self._settings = settings(*base)
+        self.transmission = transmission
+
+    def get_gain_offset(self):
+        return self._settings
+
+    def set_gain_offset(self, s, infrared=False):
+        self._settings = s
+
+    def scan(self, resolution=300, infrared=False, exposure_scale=1.0, **kw):
+        used = self._settings.scaled(exposure_scale)
+        level = [min(1.0, used.exposure[c] / 65535.0 * self.transmission[c])
+                 for c in range(3)]
+        return (np.full((8, 8, 3), 0.0) + np.array(level) * 65535
+                ).astype(np.uint16), {}
+
+
+@pytest.mark.parametrize("film, infrared, transmission, base", [
+    # a negative: blue meets the timer's ceiling
+    (FILM_NEGATIVE, False, (0.20, 0.10, 0.06), (9604, 6506, 6506)),
+    # the same read for an RGBI pass: blue held back by its headroom
+    (FILM_NEGATIVE, True, (0.20, 0.10, 0.06), (9604, 6506, 6506)),
+    # a slide, locked, with its blue pulled down to the floor
+    (FILM_POSITIVE, True, (0.9, 0.8, 0.7), (9604, 6506, 6506)),
+    (FILM_KODACHROME, False, (0.5, 0.4, 0.3), (9604, 6506, 6506)),
+    # black and white, whose green and blue stop at the cap
+    (FILM_BW, False, (0.12, 0.05, 0.05), (9604, 6506, 6506)),
+    # a locked film whose red meets the timer: the group is held back
+    (FILM_POSITIVE, False, (0.04, 0.5, 0.5), (9604, 6506, 6506)),
+])
+def test_the_roll_settles_where_auto_exposure_does_on_the_same_reading(
+        film, infrared, transmission, base):
+    scanner = ReadingScanner(transmission, base)
+    reading = scanner.scan(exposure_scale=1.0)[0]
+    stats = contact.frame_stats(reading)
+
+    got = scanner.auto_exposure(film=film, infrared=infrared, rounds=2)
+    gain = scanner.get_gain_offset().gain
+    mine = contact.scan_scales(
+        contact.metered(stats, film, infrared, base_exposure=base),
+        contact.Common(), film, infrared,
+        base_exposure=base, base_gain=gain[2])
+
+    assert list(mine.scales) == pytest.approx(got[:3], rel=1e-6)
+    assert scanner.last_metering["blue_gain"] == mine.blue_gain
+    assert [bool(v) for v in scanner.last_metering["limited"][:3]] == [
+        v in ("timer", "cap") for v in mine.limited]
+
+
+def test_the_ceilings_the_floor_and_the_cap_are_metering_s_own():
+    # Blue meets the timer on a negative.
+    low_blue = stats_of((0.3, 0.3, 0.02))
+    default = contact.metered(low_blue, FILM_NEGATIVE, False)
+    assert default[2] == pytest.approx(exposure_ceiling(
+        FILM_NEGATIVE, 2, BASE[2]))
+    exposure = contact.scan_scales(default, contact.Common(), FILM_NEGATIVE,
+                                   False)
+    assert exposure.limited == ("", "", "timer")
+
+    # Black and white's green and blue stop at the cap, red at the timer.
+    thin = stats_of((0.05, 0.05, 0.05))
+    bw = contact.scan_scales(contact.metered(thin, FILM_BW, False),
+                             contact.Common(), FILM_BW, False)
+    assert bw.limited == ("timer", "cap", "cap")
+    assert bw.counts[1] == 62000 and bw.counts[2] == 55600
+
+    # A bright slide's blue wants less than the scanner gives: floor and gain.
+    bright = stats_of((0.6, 0.6, 0.6))
+    slide = contact.scan_scales(
+        contact.metered(bright, FILM_POSITIVE, True), contact.Common(),
+        FILM_POSITIVE, True)
+    assert slide.limited[2] == "floor"
+    assert slide.counts[2] == pytest.approx(BLUE_EXPOSURE_FLOOR, abs=1)
+    assert slide.blue_gain is not None and slide.blue_gain < BLUE_GAIN_DEVICE
+    assert slide.blue_gain_factor == pytest.approx(
+        blue_gain_response(slide.blue_gain) / blue_gain_response(
+            BLUE_GAIN_DEVICE))
+
+
+def test_a_locked_film_held_by_a_ceiling_is_held_as_a_group():
+    stats = stats_of((0.04, 0.04, 0.04))                  # wants x20 of all
+    default = contact.metered(stats, FILM_POSITIVE, False)
+    assert default[0] == default[1] == default[2]
+    # Metering held it already, at the tightest ceiling; a slider that asks
+    # for more is held the same way, as a group, not channel by channel.
+    exposure = contact.scan_scales(default, contact.Common(overall=1.0),
+                                   FILM_POSITIVE, False)
+    assert exposure.held < 1.0
+    assert exposure.scales[0] == exposure.scales[1] == exposure.scales[2]
+    assert exposure.limited[0] == "timer"
+
+
+# -- the sliders ---------------------------------------------------------------
+
+
+def test_print_signs():
+    assert contact.print_sign(FILM_NEGATIVE) == -1
+    assert contact.print_sign(FILM_BW) == -1
+    assert contact.print_sign(FILM_POSITIVE) == 1
+    assert contact.print_sign(FILM_KODACHROME) == 1
+    with pytest.raises(ValueError, match="unknown film"):
+        contact.print_sign("polaroid")
+
+
+def test_a_brighter_print_is_less_exposure_on_a_negative_and_more_on_a_slide():
+    default = (2.0, 2.0, 2.0)
+    common = contact.Common(overall=1.0, channels=(0.5, 0.0, -0.5))
+    neg = contact.scan_scales(default, common, FILM_NEGATIVE, False)
+    pos = contact.scan_scales(default, common, FILM_POSITIVE, False)
+    assert neg.wanted == pytest.approx(
+        (2 * 2 ** -1.5, 2 * 2 ** -1.0, 2 * 2 ** -0.5))
+    assert pos.wanted == pytest.approx(
+        (2 * 2 ** 1.5, 2 * 2 ** 1.0, 2 * 2 ** 0.5))
+    # Redder is a negative's red *less* exposed, and a slide's more.
+    assert neg.scales[0] < neg.scales[1] < neg.scales[2]
+    assert pos.scales[0] > pos.scales[1] > pos.scales[2]
+
+
+def test_the_default_is_untouched_at_zero():
+    exposure = contact.scan_scales((2.0, 3.0, 4.0), contact.Common(),
+                                   FILM_NEGATIVE, False)
+    assert exposure.scales == pytest.approx((2.0, 3.0, 4.0))
+    assert exposure.counts == tuple(round(b * s) for b, s in
+                                    zip(BASE[:3], (2.0, 3.0, 4.0)))
+
+
+def test_blue_is_judged_as_the_rgbi_pass_will_hold_it():
+    """Metered for RGBI, blue lands on its own lower target in the RGB probe;
+    the scan holds it `blue_rgbi_headroom` times brighter, at the target."""
+    stats = stats_of((0.3, 0.3, 0.15))
+    default = contact.metered(stats, FILM_NEGATIVE, True)
+    exposure = contact.scan_scales(default, contact.Common(), FILM_NEGATIVE,
+                                   True)
+    assert exposure.blue_ratio == blue_rgbi_headroom(FILM_NEGATIVE)
+    verdict = contact.judge(stats, exposure)
+    assert verdict.levels[2] == pytest.approx(EXPOSURE_TARGET, abs=0.02)
+    assert not verdict.under and not verdict.over
+
+
+# -- the verdict ---------------------------------------------------------------
+
+
+def test_over_is_more_than_half_a_percent_at_the_rail_in_any_channel():
+    stats = stats_of((0.4, 0.4, 0.4))
+    exposure = contact.scan_scales((2.4, 2.0, 2.0), contact.Common(),
+                                   FILM_POSITIVE, False)      # red x2.4 -> 0.96
+    assert not contact.judge(stats, exposure).over
+    hot = contact.scan_scales((3.0, 2.0, 2.0), contact.Common(),
+                              FILM_POSITIVE, False)
+    verdict = contact.judge(stats, hot)
+    assert verdict.over and verdict.clipped[0] > contact.OVER_CLIPPED
+    assert any(r.startswith("clips:") and "red" in r for r in verdict.reasons)
+
+
+def test_thin_is_a_channel_peaking_under_the_level_with_exposure_to_give():
+    stats = stats_of((0.8, 0.8, 0.8))
+    exposure = contact.scan_scales((0.4, 1.0, 1.0), contact.Common(),
+                                   FILM_POSITIVE, False)
+    verdict = contact.judge(stats, exposure)
+    assert verdict.under and not verdict.over
+    assert any(r.startswith("thin:") and "red" in r for r in verdict.reasons)
+    assert verdict.levels[0] == pytest.approx(0.32, abs=0.01)
+
+
+def test_a_blue_at_the_timer_s_top_is_capped_and_never_under():
+    stats = stats_of((0.3, 0.3, 0.02))
+    exposure = contact.scan_scales(
+        contact.metered(stats, FILM_NEGATIVE, False), contact.Common(),
+        FILM_NEGATIVE, False)
+    verdict = contact.judge(stats, exposure)
+    assert verdict.levels[2] < contact.UNDER_LEVEL
+    assert verdict.capped == (False, False, True)
+    assert not verdict.under
+    assert "blue at the timer's top" in verdict.reasons
+    # The same thin level in a channel that could be raised is under.
+    thin_red = contact.judge(stats_of((0.02, 0.3, 0.3)),
+                             contact.scan_scales((2.0, 2.0, 2.0),
+                                                 contact.Common(),
+                                                 FILM_NEGATIVE, False))
+    assert thin_red.under and thin_red.capped == (False, False, False)
+
+
+def test_a_cap_is_named_for_black_and_white():
+    stats = stats_of((0.3, 0.02, 0.3))
+    exposure = contact.scan_scales(
+        contact.metered(stats, FILM_BW, False), contact.Common(),
+        FILM_BW, False)
+    verdict = contact.judge(stats, exposure)
+    assert verdict.capped[1] and not verdict.under
+    assert "green at black and white's cap" in verdict.reasons
+
+
+def test_a_frame_that_is_fine_has_no_reasons_and_is_not_marked():
+    stats = stats_of((0.5, 0.5, 0.5))
+    exposure = contact.scan_scales(
+        contact.metered(stats, FILM_NEGATIVE, False), contact.Common(),
+        FILM_NEGATIVE, False)
+    verdict = contact.judge(stats, exposure)
+    assert verdict.reasons == () and not verdict.marked
+
+
+# -- drawing -------------------------------------------------------------------
+
+WIDE_CUTS = np.array([[-8.0, 0.0]] * 3)
+
+
+def frame_at(level, shape=(24, 32)):
+    rng = np.random.default_rng(3)
+    return (level * (0.5 + rng.random(shape + (3,)))).astype(np.float32)
+
+
+@pytest.mark.parametrize("film, invert", [(FILM_NEGATIVE, True),
+                                          (FILM_POSITIVE, False)])
+def test_a_slider_move_shifts_every_frame_by_the_same_amount(film, invert):
+    """In log space an exposure change is a uniform shift, whatever is in the
+    frame: that is what makes the sheet read like a print."""
+    default = (2.0, 2.0, 2.0)
+    frames = [frame_at(0.04), frame_at(0.1), frame_at(0.02)]
+    before = contact.scan_scales(default, contact.Common(), film, False)
+    after = contact.scan_scales(default, contact.Common(overall=0.5), film,
+                                False)
+    span = WIDE_CUTS[:, 1] - WIDE_CUTS[:, 0]
+    # Half a stop in the print's direction is a brighter picture by half a
+    # stop of the cut's span, on both: a negative's scan goes down and the
+    # inversion turns it round.
+    shift = 0.5 * 255.0 / span
+    for frame in frames:
+        a = contact.render(frame, before, WIDE_CUTS, invert).astype(float)
+        b = contact.render(frame, after, WIDE_CUTS, invert).astype(float)
+        assert (b - a) == pytest.approx(
+            np.broadcast_to(shift, a.shape), abs=1.01)
+    # And it is the same for every frame, not just correct for each.
+    deltas = [(contact.render(f, after, WIDE_CUTS, invert).astype(float)
+               - contact.render(f, before, WIDE_CUTS, invert).astype(float)
+               ).mean() for f in frames]
+    assert max(deltas) - min(deltas) < 0.5
+
+
+def test_a_channel_slider_moves_only_its_channel():
+    default = (2.0, 2.0, 2.0)
+    frame = frame_at(0.05)
+    a = contact.render(frame, contact.scan_scales(
+        default, contact.Common(), FILM_NEGATIVE, False), WIDE_CUTS, True)
+    b = contact.render(frame, contact.scan_scales(
+        default, contact.Common(channels=(1.0, 0.0, 0.0)), FILM_NEGATIVE,
+        False), WIDE_CUTS, True)
+    assert (a[..., 1:] == b[..., 1:]).all()
+    assert (b[..., 0] > a[..., 0]).all()                 # a redder print
+
+
+def test_unmarked_frames_are_drawn_with_no_tint_at_all():
+    frame = frame_at(0.05)
+    exposure = contact.scan_scales((2.0,) * 3, contact.Common(),
+                                   FILM_NEGATIVE, False)
+    fine = contact.Verdict((0.5,) * 3, (0.0,) * 3, False, False,
+                           (False,) * 3)
+    plain = contact.render(frame, exposure, WIDE_CUTS, True)
+    assert (contact.render(frame, exposure, WIDE_CUTS, True, fine)
+            == plain).all()
+
+
+def test_over_frames_are_washed_and_their_rail_pixels_painted_solid():
+    """Judged on the predicted value, per channel: a pixel is at the rail when
+    *its* channel, times that channel's response, reaches full scale."""
+    frame = np.full((8, 8, 3), 0.3, dtype=np.float32)
+    frame[0, 0] = (0.6, 0.3, 0.3)        # red x2 -> 1.2: at the rail
+    frame[1, 1] = (0.3, 0.6, 0.3)        # green x1: 0.6, not
+    frame[2, 2] = (0.3, 0.3, 0.9)        # blue x1.2: 1.08, at the rail
+    exposure = contact.Exposure(
+        film=FILM_POSITIVE, infrared=False, wanted=(2.0, 1.0, 1.2),
+        scales=(2.0, 1.0, 1.2), counts=(0, 0, 0), limited=("", "", ""),
+        held=1.0, blue_gain=None, blue_gain_factor=1.0, blue_gain_short=None,
+        blue_ratio=1.0, response=(2.0, 1.0, 1.2))
+    over = contact.Verdict((1.0, 0.3, 0.3), (0.02, 0.0, 0.0), True, False,
+                           (False,) * 3)
+    plain = contact.render(frame, exposure, WIDE_CUTS, False)
+    marked = contact.render(frame, exposure, WIDE_CUTS, False, over)
+
+    solid = (marked == np.array(contact.MARK_RGB)).all(axis=2)
+    expected = np.zeros((8, 8), dtype=bool)
+    expected[0, 0] = expected[2, 2] = True
+    # Every rail pixel is painted; the neighbours of the one with a bright
+    # green channel that is *not* at the rail are not.
+    assert (solid == expected).all()
+    # Elsewhere the picture is the plain one under the wash.
+    wash = np.rint(plain * (1 - contact.TINT_ALPHA)
+                   + np.array(contact.MARK_RGB) * contact.TINT_ALPHA)
+    assert np.abs(marked[~expected].astype(int)
+                  - wash.astype(int)[~expected]).max() <= 1
+
+
+def test_an_under_frame_is_washed_with_no_solid_red():
+    frame = np.full((6, 6, 3), 0.3, dtype=np.float32)
+    frame[0, 0] = (0.6, 0.3, 0.3)                          # at the rail at x2
+    exposure = contact.Exposure(
+        film=FILM_POSITIVE, infrared=False, wanted=(2.0,) * 3,
+        scales=(2.0,) * 3, counts=(0, 0, 0), limited=("", "", ""), held=1.0,
+        blue_gain=None, blue_gain_factor=1.0, blue_gain_short=None,
+        blue_ratio=1.0, response=(2.0, 2.0, 2.0))
+    under = contact.Verdict((0.2, 0.6, 0.6), (0.0,) * 3, False, True,
+                            (False,) * 3)
+    plain = contact.render(frame, exposure, WIDE_CUTS, False)
+    marked = contact.render(frame, exposure, WIDE_CUTS, False, under)
+    assert not (marked == np.array(contact.MARK_RGB)).all(axis=2).any()
+    wash = np.rint(plain * (1 - contact.TINT_ALPHA)
+                   + np.array(contact.MARK_RGB) * contact.TINT_ALPHA)
+    assert np.abs(marked.astype(int) - wash.astype(int)).max() <= 1
+
+
+def test_the_cuts_are_one_mapping_for_the_roll():
+    """Pooled over every frame at the default and the same for each: a dim
+    frame stays dim beside a bright one, where a per-frame stretch would make
+    them alike."""
+    stats = [stats_of((0.1, 0.1, 0.1)), stats_of((0.6, 0.6, 0.6))]
+    exposure = contact.scan_scales((1.0,) * 3, contact.Common(),
+                                   FILM_POSITIVE, False)
+    cuts = contact.display_cuts(stats, exposure)
+    assert cuts.shape == (3, 2) and (cuts[:, 1] > cuts[:, 0]).all()
+    dim = contact.render(contact.to_base(picture((0.1,) * 3)), exposure, cuts,
+                         False)
+    bright = contact.render(contact.to_base(picture((0.6,) * 3)), exposure,
+                            cuts, False)
+    assert bright.mean() > dim.mean() + 20
+
+
+def test_a_render_of_a_pooled_roll_does_not_depend_on_the_slider_for_its_cuts():
+    stats = [stats_of((0.1, 0.1, 0.1)), stats_of((0.6, 0.6, 0.6))]
+    default = contact.scan_scales((1.0,) * 3, contact.Common(), FILM_NEGATIVE,
+                                  False)
+    first = contact.display_cuts(stats, default)
+    again = contact.display_cuts(stats, default)
+    assert (first == again).all()
