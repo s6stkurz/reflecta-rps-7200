@@ -119,6 +119,7 @@ from rps7200.session import (                              # noqa: E402
     UNFILED,
     Approved,
     Calibrate,
+    Look,
     Move,
     Prescan,
     Result,
@@ -149,6 +150,7 @@ from rps7200.session import (                              # noqa: E402
     highest_given,
     legacy_shift,
     listed_strips,
+    look_prescans,
     manifest_settings,
     new_roll_name,
     number_spans,
@@ -804,6 +806,15 @@ class ScannerGui:
         #: still holds. Kept rather than read again each time, so a walk
         #: written over since is seen as another walk, not taken for this one.
         self._walk_seen: tuple[str, str] | None = None
+        #: The sheet's looks (`SheetLook`) by place, with the walk and folder
+        #: they are of (`_looks_now`): a look prescan taken again over the
+        #: strip, kept here because the sheet that shows it is a window that
+        #: closes. Another walk's are dropped, never shown on this one.
+        self._looks: dict[int, SheetLook] = {}
+        self._looks_of: tuple[str, str] | None = None
+        #: Whether the job running is a look (`Look`): its end is no roll's
+        #: and no walk's (`_look_ended`).
+        self._look_running = False
         #: The roll name this window last put in the roll box itself -- a
         #: new roll's generated name, a reopened roll's folder. A fresh walk
         #: with that still in the box is a new strip and gets a new name; only
@@ -3095,8 +3106,8 @@ class ScannerGui:
         self.session.submit(job)
         if self.session.outstanding() and not self.session.dead:
             self.b_stop.configure(state="normal", text=self._stop_text())
-        if isinstance(job, Roll):
-            self._aim_from = None                # a roll moves the film
+        if isinstance(job, (Roll, Look)):
+            self._aim_from = None                # a roll or a look moves the film
 
     def _stop_text(self) -> str:
         """What Stop says: of the job a stop would act on (B4-T2).
@@ -4566,11 +4577,14 @@ class ScannerGui:
         # A strip's place in its roll, for the numbers its cells show.
         numbers = (place_of(self._sheet_roll, strict=False)
                    if self._sheet_roll is not None else None)
+        # Its looks -- the strip taken again at the roll's exposure -- from
+        # this session's and from the library, for this walk and no other.
         self.sheet = _ContactSheet(self, self.survey, offsets=kept,
                                    proposals=notes,
                                    readings=(progress.offsets, progress.notes),
                                    generation=progress.generation,
-                                   numbers=numbers, **cells)
+                                   numbers=numbers,
+                                   looks=self._looks_now(), **cells)
 
     def _sheet_cost(self, options: dict) -> tuple[Callable[..., RollSeconds],
                                                   str | None]:
@@ -6507,6 +6521,224 @@ class ScannerGui:
             and self.sheet.alive() else self.root)
         return True
 
+    # -- the look: the strip taken again at the sheet's exposure -----------
+
+    def _look_store(self) -> dict[int, SheetLook]:
+        """The looks held for the walk the sheet's folder holds now: none
+        where it is another walk than the looks were taken on, or none at
+        all (a folder with no walk, one from before walk ids). Never another
+        walk's -- a walk made again over a strip has other pictures at the
+        same places."""
+        folder, walk = self._sheet_roll, self._sheet_walk()
+        of = ((walk, _folder_key(folder))
+              if folder is not None and isinstance(walk, str) else None)
+        if of != self._looks_of:
+            self._looks, self._looks_of = {}, of
+        return self._looks
+
+    def _load_look(self, number: int, entry: Path) -> SheetLook | None:
+        """A look read back from its library entry: corrected by today's
+        code like every view of an entry (`library.corrected`), and at what
+        its record says it was taken at."""
+        try:
+            image, record = library.corrected(entry)
+        except (OSError, ValueError, KeyError) as exc:
+            self._say(f"look of frame {number} ({Path(entry).name}) could not "
+                      f"be read: {exc}")
+            return None
+        said = (record.get("extra") or {}).get("look")
+        look = sheet_look(image, said, number=number, entry=Path(entry))
+        if look is None:
+            self._say(f"look of frame {number} ({Path(entry).name}) does not "
+                      "say what it was taken at; not used")
+        return look
+
+    def _looks_now(self) -> dict[int, SheetLook]:
+        """The looks of the walk the sheet shows: those this session took
+        and, from the library, the newest of each place filed for it
+        (`look_prescans`) -- which is how a sheet reopened in another
+        session finds them. One in memory that is the newest is not read
+        again."""
+        store = self._look_store()
+        if self._looks_of is None:
+            return {}
+        try:
+            filed = look_prescans(self.session.root, self._sheet_roll,
+                                  self._looks_of[0])
+        except OSError:
+            filed = {}
+        for number, entry in sorted(filed.items()):
+            held = store.get(number)
+            if (held is not None and held.entry is None) or (
+                    held is not None and held.entry is not None
+                    and Path(held.entry).name >= Path(entry).name):
+                continue
+            loaded = self._load_look(number, entry)
+            if loaded is not None:
+                store[number] = loaded
+        return dict(store)
+
+    def take_look(self, result) -> None:
+        """A look prescan came back (a result of kind ``"look"``): to the
+        open sheet and to the window's store -- and nowhere else. Never the
+        survey, the filmstrip or the edge reader: it is a picture of a place
+        at another exposure, not a walk's and not a frame."""
+        said = (result.meta or {}).get("look")
+        store = self._look_store()
+        walk = self._looks_of[0] if self._looks_of is not None else None
+        if (walk is None or not isinstance(said, dict)
+                or said.get("walk_id") != walk):
+            self._say(f"a look of frame {result.number} arrived for a walk "
+                      "this sheet does not show; not used")
+            return
+        look = sheet_look(result.image, said, number=int(result.number),
+                          seq=int(result.seq))
+        if look is None:
+            self._say(f"the look of frame {result.number} does not say what "
+                      "it was taken at; not used")
+            return
+        store[look.number] = look
+        sheet = self.sheet
+        if sheet is not None and sheet.alive():
+            sheet.take_look(look)
+
+    def _look_filed(self, seq: int, entry) -> None:
+        """A look's entry is in the library: keep it, so the picture in
+        memory and the one reopened later are known to be the same."""
+        for look in self._looks.values():
+            if look.seq == seq:
+                look.entry = Path(entry)
+
+    def _look_ended(self) -> None:
+        """A look is over, finished or failed: nothing of a roll's or a
+        walk's to settle -- no manifest was written, no frame scanned -- so
+        only the sheet's line about what it holds is said again."""
+        self._look_running = False
+        sheet = self.sheet
+        if sheet is not None and sheet.alive():
+            sheet._show_looks()
+
+    def on_look_chosen(self, numbers: tuple[int, ...], exposure,
+                       options=None) -> bool:
+        """Walk the strip again, taking each ticked frame's prescan at the
+        sheet's exposure (`_ContactSheet.look_commission`), to judge them on
+        what the scan will hold.
+
+        A walk's cost and none of a roll's: whole-frame moves only, no
+        position applied or measured, nothing written in the strip's folder.
+        Each prescan is filed in the library like any pass. Asked once, as
+        every job that moves the film is; True once the look is handed over.
+        """
+        title = "Prescan again at this exposure"
+        sheet = self.sheet
+        over = sheet.top if sheet is not None and sheet.alive() else None
+        if exposure is None:
+            messagebox.showinfo(
+                title, "\"Meter all frames the same\" is off: there is no "
+                "exposure to look at.", parent=over or self.root)
+            return False
+        if exposure["scales"] is None:
+            messagebox.showinfo(
+                title, f"{exposure['said'].capitalize()}.\n\nNothing was "
+                "moved.", parent=over or self.root)
+            return False
+        if self._working():
+            messagebox.showinfo(
+                title, "The scanner is busy. Wait for it to finish, or stop "
+                "it, then press this again.", parent=over or self.root)
+            return False
+        if self._no_scanner(title, over):
+            return False
+        if self._calibration_missing(over):
+            return False
+        folder = self._sheet_roll
+        walk = self._sheet_walk()
+        if folder is None or not isinstance(walk, str):
+            messagebox.showinfo(
+                title, "This sheet's strip has no walk on disk that a look "
+                "can be filed under (a walk from before walks had an id, or "
+                "none). Walk the strip again. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        # A strip shown from outside this window's rolls is refused
+        # everything that writes: a look is filed under its folder's walk.
+        try:
+            here = self._roll_folder(keep=False)
+        except (OSError, ValueError):
+            here = None
+        if here is None or _folder_key(here) != _folder_key(folder):
+            messagebox.showinfo(
+                title, f"{Path(str(folder)).name} is not under this window's "
+                f"rolls folder ({self.session.rolls}), so nothing that writes "
+                "is offered on it, and a look is that. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        if self._walk_replaced():
+            return False
+        walked = {int(r.number) for r in self.survey if not is_blank(r)}
+        wanted = sorted({int(n) for n in numbers})
+        blank = [n for n in wanted if n not in walked]
+        wanted = [n for n in wanted if n in walked]
+        if not wanted:
+            messagebox.showinfo(
+                title, "No ticked frame holds a picture to look at again: "
+                "tick the frames to take." + (
+                    f" ({places_said(place_of(folder, strict=False), blank)} "
+                    "had none.)" if blank else ""), parent=over or self.root)
+            return False
+        strip = place_of(folder, strict=False)
+        stub = [n for n in wanted if strip is not None
+                and strip.past_its_end(n)]
+        if stub:
+            messagebox.showinfo(
+                title, f"{places_said(strip, stub)} {is_are(len(stub))} past "
+                f"where strip {strip.strip} ends. Untick "
+                f"{'it' if len(stub) == 1 else 'them'}. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        film = str(exposure.get("film")
+                   or (options or {}).get("film") or self.v_film.get())
+        infrared = bool(exposure.get("infrared"))
+        # The window's own refusal for a film that cannot take what the roll
+        # is for -- the session refuses it again, before the film moves.
+        if infrared_refused(film, infrared):
+            messagebox.showinfo(title, infrared_refused(film, infrared)
+                                + "\n\nNothing was moved.",
+                                parent=over or self.root)
+            return False
+        start_at, span = chosen_span(wanted)
+        dpi = PRESCAN_LADDER[0]
+        move, move_s = seek_note(self._transport, start_at, strip)
+        cost = roll_cost(predpi=dpi, dpi=dpi, infrared=False, fast_ir=False,
+                         film=None, meter="none", dry=True)
+        if not messagebox.askokcancel(
+            title,
+            f"Take {counted(len(wanted), 'frame')} again at the sheet's "
+            f"exposure: {places_said(strip, wanted, scan=True)}.\n\n"
+            f"{move}\n\n"
+            f"Each is {exposure['said']}, 16-bit, at {dpi} dpi. That is "
+            f"what the roll's scan ({exposure['scan_said']}) will hold, "
+            "measured instead of predicted from the walk's 8-bit prescans.\n\n"
+            f"Roughly {_duration(cost(len(wanted), span).typical + move_s)}: "
+            "a walk's cost, film moved by whole frames only. Positions stay "
+            "the first walk's -- nothing is aimed or held, and the sheet's "
+            "positions are not applied. Each prescan is filed in the library; "
+            "nothing is written in the strip's folder. The film must be in "
+            "the transport, on this strip."
+            + (f"\n\nNot taken (no picture walked there): "
+               f"{places_said(strip, blank)}." if blank else "")
+            + "\n\nStart?",
+            parent=over or self.root):
+            return False
+        self._hand_over(Look(
+            out=str(folder), numbers=tuple(wanted),
+            exposure_scale=tuple(exposure["scales"]),
+            exposure=dict(exposure["decision"]), film=film,
+            infrared=infrared, prescan_resolution=dpi, walk_id=walk,
+            notes=self._notes(), tags=self._tags()))
+        self._look_running = True
+        return True
+
     def _scanned_in(self, folder) -> set[int]:
         """The frames of the sheet's roll that are already scanned.
 
@@ -7368,6 +7600,7 @@ class ScannerGui:
                 self._job_running = event.done
                 self._last_job = event.done
                 self._running_job = event.job
+                self._look_running = isinstance(event.job, Look)
                 if isinstance(event.job, Roll):
                     self._roll_jobs[event.done] = RollRun.of(event.job)
                 self._job = event.text
@@ -7395,6 +7628,11 @@ class ScannerGui:
             self._set_busy(event.busy)
         elif event.kind == "progress":
             self._progress(event.done, event.total)
+        elif event.kind == "result" and event.result.kind == "look":
+            # A look prescan is the sheet's and nobody else's: not a result
+            # the filmstrip shows, not the survey's walk, not the edge
+            # reader's, and not a frame or a prescan of any roll's tally.
+            self.take_look(event.result)
         elif event.kind == "result":
             self._add_result(event.result)
             self._job_results.append(event.result)
@@ -7458,6 +7696,7 @@ class ScannerGui:
             for r in self.results:
                 if r.seq == event.done:
                     r.entry = Path(event.text)
+            self._look_filed(event.done, event.text)
         elif event.kind == "filing":
             self._filing(event.filing)
             self._mark_filed(event.filing)
@@ -7476,7 +7715,9 @@ class ScannerGui:
             self._roll_wall_start = None
             self._roll_seeking = False
             self.v_roll_eta.set("")
-            if self._surveying:
+            if self._look_running:
+                self._look_ended()
+            elif self._surveying:
                 self._walk_ended()
                 if self.survey:
                     self.on_contact_sheet()
@@ -7516,7 +7757,11 @@ class ScannerGui:
             self.v_roll_eta.set("")
             self._set_busy(False)
             self._light("broken")
-            if self._surveying:
+            if self._look_running:
+                # A look that failed leaves what it took, in the library and
+                # on the sheet; there is no walk or roll to settle.
+                self._look_ended()
+            elif self._surveying:
                 # What was walked before the failure is still a walk, and the
                 # sheet still opens on it -- and can be walked on from.
                 self._walk_ended()
@@ -7567,7 +7812,10 @@ class ScannerGui:
         that job's.
         """
         others = self.session.outstanding()
-        if isinstance(job, Calibrate):
+        if isinstance(job, Look):
+            if not any(isinstance(j, Look) for j in others):
+                self._look_running = False
+        elif isinstance(job, Calibrate):
             if (self._calibration_pending
                     and not any(isinstance(j, Calibrate) for j in others)):
                 self._calibration_pending = False
@@ -14019,7 +14267,8 @@ def stop_label(job) -> str:
     passed because its roll was called "tour-roll". The words remain the
     fallback for a caller that has only them.
     """
-    if isinstance(job, Roll):
+    if isinstance(job, (Roll, Look)):
+        # A look stops after the frame in flight as a walk does.
         roll = True
     elif job is None or isinstance(job, str):
         text = job or ""
@@ -15433,6 +15682,112 @@ def print_hint(film: str) -> str:
             "red")
 
 
+class SheetLook:
+    """One place's look prescan as the sheet holds it: the picture, and what
+    it was taken at.
+
+    ``taken`` is the factor from a pixel at the device's base exposure to a
+    pixel of this picture, blue's lowered gain included -- what
+    `contact.frame_stats` and `contact.to_base` divide by, so a look reads as
+    fractions of the base exposure like the walk's own prescan. ``scales`` are
+    what was sent. ``seq`` ties it to the result it came as (the "filed" event
+    gives ``entry``), ``entry`` is its library entry once there is one.
+
+    A plain class: this module is loaded by path in the tests, where a
+    dataclass cannot find its module to read its annotations in.
+    """
+
+    def __init__(self, number: int, image: np.ndarray,
+                 taken: tuple[float, float, float], scales: tuple[float, ...],
+                 seq: int = 0, entry: Path | None = None) -> None:
+        self.number = number
+        self.image = image
+        self.taken = taken
+        self.scales = scales
+        self.seq = seq
+        self.entry = entry
+
+
+def sheet_look(image, said, *, number: int, seq: int = 0,
+               entry: Path | None = None) -> SheetLook | None:
+    """A look from its picture and the record it carries (``extra.look``: the
+    walk, ``taken_scales``, ``exposure_scale``), or None where the record
+    does not say what the picture was taken at -- which no frame is judged
+    on, since a picture whose exposure is unknown is no measurement."""
+    if image is None or not isinstance(said, dict):
+        return None
+    try:
+        taken = tuple(float(v) for v in said["taken_scales"])[:3]
+        scales = tuple(float(v) for v in said["exposure_scale"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(taken) != 3 or min(taken) <= 0:
+        return None
+    return SheetLook(int(number), image, taken, scales, int(seq), entry)
+
+
+def look_exposure_said(look: contact.LookExposure) -> str:
+    """What the look prescan is sent, said for the confirmation: the counts,
+    blue's lowered gain, and where it cannot reach what the scan will hold."""
+    said = ("an RGB prescan at R x{:.2f} G x{:.2f} B x{:.2f} (counts R {} G {} "
+            "B {})".format(*look.scales, *look.counts))
+    if look.blue_gain is not None:
+        said += f", blue's gain lowered to {look.blue_gain}"
+    short = [n for n, c in zip(("red", "green", "blue"), look.capped) if c]
+    if short:
+        said += ("; the timer cannot give " + _and_joined(short)
+                 + " what the scan will have, so the look is dimmer there")
+    return said
+
+
+def look_decision(exposure: contact.Exposure, look: contact.LookExposure,
+                  common: contact.Common) -> dict:
+    """The decision a `Look` carries (`DirectScanner.fixed_exposure_record`):
+    the look's own blue gain and limits -- an RGB pass, so not the roll's --
+    and how the sliders got to the exposure it stands for."""
+    limited = ["timer" if look.capped[c] else "" for c in range(3)]
+    if look.blue_gain is not None and not limited[2]:
+        limited[2] = "floor"
+    return {
+        "rule": common.rule,
+        "overall": float(common.overall),
+        "channels": [float(v) for v in common.channels],
+        "blue_gain": look.blue_gain,
+        "limited": limited,
+    }
+
+
+def looks_said(looks: dict, walked, exposure: contact.Exposure | None) -> str:
+    """The sheet's line about its looks: how many frames' verdicts are read
+    from one, and how far the exposure has moved since they were taken.
+
+    ``walked`` are the numbers of the frames judged. A look taken at an
+    exposure the sliders have since left is still a measurement -- the
+    sensor is linear -- and is said as that, with how far off it was taken
+    (stops, the largest channel), since a frame that clipped in it is
+    clipped in whatever is brighter."""
+    walked = list(walked)
+    if not looks:
+        return ("verdicts are predicted from the walk's 8-bit prescans; "
+                "\"Prescan again at this exposure\" measures them.")
+    held = [n for n in walked if n in looks]
+    parts = [f"verdicts for {len(held)} of {len(walked)} frames are read from "
+             "a prescan taken again (16-bit)"]
+    if exposure is not None:
+        worst = 0.0
+        for n in held:
+            for c in range(3):
+                ratio = exposure.response[c] / looks[n].taken[c]
+                worst = max(worst, abs(math.log2(ratio)))
+        parts.append("taken at the exposure now chosen" if worst < 0.05 else
+                     f"the exposure is now up to {worst:.2f} stops from where "
+                     "they were taken")
+    rest = len(walked) - len(held)
+    if rest:
+        parts.append(f"{rest} still from the walk's prescan")
+    return "; ".join(parts) + "."
+
+
 
 class _ContactSheet:
     """The whole surveyed strip at once, with a tick against each picture.
@@ -15502,7 +15857,7 @@ class _ContactSheet:
                  rotations=None, flips=None,
                  done=None, ticks=None, options=None,
                  readings=None, generation=None, holds=None, numbers=None,
-                 common=None):
+                 common=None, looks=None):
         self.gui = gui
         #: The strip's place in its roll of strips (`session.StripPlace`),
         #: for the numbers its frames have across the roll -- what their
@@ -15556,6 +15911,14 @@ class _ContactSheet:
         #: Each frame's read prescan, by number: ``(id of the image read,
         #: stats)``. Read once, whatever the sliders do (`_stats_of`).
         self._stats: dict[int, tuple[int, contact.FrameStats]] = {}
+        #: Each place's look prescan, by number (`SheetLook`): the strip taken
+        #: again at the roll's exposure, 16-bit. A frame with one is judged on
+        #: it and drawn from it; the default exposure and the display cuts
+        #: stay the walk's (`_derive`), so a look never moves what it is a
+        #: measurement against. Held by the window, which hands them on.
+        self.looks: dict[int, SheetLook] = dict(looks or {})
+        #: Each look read once, as `_stats` is: ``(id of the image, stats)``.
+        self._look_stats: dict[int, tuple[int, contact.FrameStats]] = {}
         #: Each frame's picture at cell size as fractions of the base
         #: exposure, by number, with what it was made from ``(image id,
         #: turn, mirror)``: made once, and again only when the frame is
@@ -15913,8 +16276,20 @@ class _ContactSheet:
         self.l_hint.pack(anchor="w", pady=(2, 0))
         self.l_exposure = ttk.Label(panel, wraplength=900, justify="left")
         self.l_exposure.pack(anchor="w", pady=(2, 0))
+        # The strip taken again at this exposure, to judge the frames on
+        # what the scan will hold rather than on a prediction from the
+        # walk's 8-bit prescans.
+        looking = ttk.Frame(panel)
+        looking.pack(fill="x", pady=(4, 0))
+        self.b_look = ttk.Button(looking, text="Prescan again at this exposure",
+                                 command=self._look)
+        self.b_look.pack(side="left")
+        self.l_looks = ttk.Label(looking, foreground="#777", wraplength=700,
+                                 justify="left")
+        self.l_looks.pack(side="left", padx=(8, 0))
         if self.common_on:
             panel.pack(fill="x", after=self._common_row)
+        self._show_looks()
 
     def _film(self) -> str:
         """The film the sheet is set to: its own box once built, what it
@@ -15944,6 +16319,18 @@ class _ContactSheet:
             held = (id(result.image),
                     contact.frame_stats(result.image, (1.0, 1.0, 1.0)))
             self._stats[result.number] = held
+        return held[1]
+
+    def _judged_stats(self, result) -> contact.FrameStats:
+        """What a frame is judged on: its look where it has one, read once
+        at what it was taken at, else the walk's prescan (`_stats_of`)."""
+        look = self.looks.get(result.number)
+        if look is None:
+            return self._stats_of(result)
+        held = self._look_stats.get(result.number)
+        if held is None or held[0] != id(look.image):
+            held = (id(look.image), contact.frame_stats(look.image, look.taken))
+            self._look_stats[result.number] = held
         return held[1]
 
     def _derive(self) -> bool:
@@ -15976,8 +16363,11 @@ class _ContactSheet:
                 self._derived_for = key
             self.exposure = contact.scan_scales(
                 self._default, self.common, film, infrared)
-            self.verdicts = {r.number: contact.judge(s, self.exposure)
-                             for r, s in zip(walked, stats)}
+            # Judged on the look where there is one; the default and the cuts
+            # above are the walk's alone, whatever has been looked at.
+            self.verdicts = {r.number: contact.judge(self._judged_stats(r),
+                                                     self.exposure)
+                             for r in walked}
         except ValueError as exc:
             self.exposure, self.verdicts = None, {}
             self._derived_for = None
@@ -15990,11 +16380,17 @@ class _ContactSheet:
         exposure (`contact.to_base`): turned as the cell is turned, sampled as
         `_render` samples it, and made again only when the frame is turned
         or mirrored -- a slider never reads a prescan."""
+        look = self.looks.get(result.number)
         key = (id(result.image), int(result.rotation) % 360,
-               bool(result.flipped))
+               bool(result.flipped), id(look.image) if look else None)
         held = self._bases.get(result.number)
         if held is None or held[0] != key:
-            held = (key, contact.to_base(self._cell_pixels(result)))
+            # A look is the same place turned the same way, taken at
+            # another exposure: its pixels over what it was taken at are
+            # the same fractions of the base exposure.
+            held = (key, contact.to_base(
+                self._cell_pixels(result, look.image if look else None),
+                look.taken if look else (1.0, 1.0, 1.0)))
             self._bases[result.number] = held
         return held[1]
 
@@ -16085,6 +16481,58 @@ class _ContactSheet:
             self.l_exposure.configure(text=exposure_said(self.exposure),
                                       foreground="#444")
         self.l_hint.configure(text=print_hint(self._film()))
+        self._show_looks()
+
+    def _show_looks(self) -> None:
+        """The line beside the look button, and the button: offered where
+        an exposure is decided, which is what a look is taken at."""
+        self.b_look.configure(
+            state="normal" if self.exposure is not None else "disabled")
+        self.l_looks.configure(text=looks_said(
+            self.looks, [r.number for r in self._walked()], self.exposure))
+
+    def take_look(self, look: SheetLook) -> None:
+        """A place's look prescan arrived (`ScannerGui.take_look`): it
+        judges and draws that frame from now on, and only that frame is
+        drawn again. The default and the cuts are the walk's and stay."""
+        number = look.number
+        if not any(r.number == number for r in self.frames):
+            return
+        self.looks[number] = look
+        self._look_stats.pop(number, None)
+        self._bases.pop(number, None)
+        if self.common_on:
+            self._derive()
+            self._show_exposure()
+            self._schedule_redraw()
+        else:
+            self._show_looks()
+
+    def _look(self) -> None:
+        """The button: take the ticked frames again at this exposure."""
+        self.gui.on_look_chosen(self.chosen(), self.look_commission(),
+                                self.scan_options())
+
+    def look_commission(self) -> dict | None:
+        """What a look is sent for `ScannerGui.on_look_chosen`: None where
+        the switch is off, else ``{"scales", "decision", "film", "infrared",
+        "said", "capped"}`` -- the RGB prescan that shows what the roll's
+        exposure will hold (`contact.look_scales`), with scales None and the
+        reason in ``said`` where no exposure could be decided."""
+        commission = self.commission()
+        if commission is None or commission["scales"] is None:
+            return commission
+        exposure = self.exposure
+        assert exposure is not None
+        look = contact.look_scales(exposure)
+        return {
+            "scales": tuple(float(v) for v in look.scales),
+            "decision": look_decision(exposure, look, self.common),
+            "film": exposure.film, "infrared": exposure.infrared,
+            "said": look_exposure_said(look),
+            "scan_said": exposure_said(exposure),
+            "capped": tuple(look.capped), "notes": tuple(look.notes),
+        }
 
     def _schedule_redraw(self) -> None:
         """Draw every cell again -- once, however many moves came first. A
@@ -16432,14 +16880,17 @@ class _ContactSheet:
                           "frame of the film")
         self._changed()
 
-    def _cell_pixels(self, result) -> np.ndarray:
-        """The prescan turned the way the frame is, at the cell's size.
+    def _cell_pixels(self, result, image: np.ndarray | None = None
+                     ) -> np.ndarray:
+        """The prescan turned the way the frame is, at the cell's size --
+        ``image`` where it is its look, in place of the walk's.
 
         preview.sample, not preview.fit: fit decimates by whole integers only,
         so a 428 px prescan asked to fill a 210 px cell comes back 143 px wide
         -- a third of the space, and softer than it needs to be. sample scales
         fractionally and fills the cell."""
-        turned = preview.orient(result.image, result.rotation, result.flipped)
+        turned = preview.orient(result.image if image is None else image,
+                                result.rotation, result.flipped)
         scale = min(self.CELL / max(turned.shape[1], 1),
                     self.CELL / max(turned.shape[0], 1))
         return preview.sample(turned, scale, 0.0, 0.0,

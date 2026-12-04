@@ -3985,6 +3985,9 @@ class DirectScanner:
         keep_raw: bool = False,
         film: str = FILM_NEGATIVE,
         shading: bool = True,
+        exposure_scale: float | Sequence[float] = 1.0,
+        depth: int = DEPTH_8,
+        metering: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, ScanParameters]:
         """Low-resolution RGB pass over the full transport.
 
@@ -4000,11 +4003,27 @@ class DirectScanner:
         half, which is the fix, not skipping the correction. A raw prescan is
         still a picture shown before calibration is applied, which is exactly
         what this driver no longer does anywhere.
+
+        ``exposure_scale``, ``depth`` and ``metering`` are for the contact
+        sheet's look prescan only: the pass at the roll's one exposure, in
+        16-bit, that shows what the scan will hold (`rps7200.contact.
+        look_scales`; ``metering`` is the `fixed_exposure_record` that says
+        so, carrying blue's lowered gain where its exposure is at the
+        floor). Left at their defaults -- the device's own settings, 8-bit,
+        no record -- the pass is exactly what it always was, and the scale and
+        the record are handed to `scan` only when set, so a framing prescan
+        sends the same commands as before.
         """
+        looking: dict[str, Any] = {}
+        if not _is_unity(exposure_scale):
+            looking["exposure_scale"] = exposure_scale
+        if metering is not None:
+            looking["metering"] = metering
         image, meta = self.scan(
             resolution=resolution,
             infrared=False,
-            depth=DEPTH_8,
+            depth=depth,
+            **looking,
             frame=frame or FULL_FRAME,
             # True unless the caller chose raw on purpose (`--no-shading`).
             shading=shading,
@@ -6610,6 +6629,9 @@ class DirectScanner:
         take_blank: Iterable[int] = (),
         exposure_scale: Sequence[float] | None = None,
         exposure_decision: dict[str, Any] | None = None,
+        prescan_exposure: Sequence[float] | None = None,
+        prescan_depth: int = DEPTH_8,
+        prescan_metering: dict[str, Any] | None = None,
     ) -> Iterator[RollFrame]:
         """Walk a roll or strip, yielding one :class:`RollFrame` per picture.
 
@@ -6724,6 +6746,15 @@ class DirectScanner:
         carried as `RollFrame.colour` with the RGBI pass's own record in
         `RollFrame.capture`. Off by default: a caller that files a frame from
         `capture_record()` after it is yielded would read the RGB pass's.
+
+        ``prescan_exposure``, ``prescan_depth`` and ``prescan_metering`` are
+        the contact sheet's look walk (`session.Look`): the roll's own
+        prescan of each place -- and only that one; a hold's or an aim's
+        stay at the device's own settings -- is taken at that exposure, in
+        that depth, with that record (`prescan`). Handed to the prescan only
+        where ``prescan_exposure`` is set, so every other walk and roll
+        sends what it always did. A walk that is not told to correct or
+        hold sends no sub-frame move, whatever the exposure.
         """
         # Why this roll ended before its strip did, where it gave up rather
         # than reached an end: read by the caller once the roll is over.
@@ -6886,6 +6917,14 @@ class DirectScanner:
                     # The roll's film, so the prescan's entry says what was in
                     # the transport; it was recorded as "negative" whatever it was.
                     film=film,
+                    # Only where a look walk asks for it: the other walks
+                    # and rolls call it exactly as they did.
+                    **({"exposure_scale": prescan_exposure,
+                        "depth": prescan_depth,
+                        "metering": (copy.deepcopy(prescan_metering)
+                                     if prescan_metering is not None
+                                     else None)}
+                       if prescan_exposure is not None else {}),
                 )
                 raw_prescan = self.last_pixels_raw
                 prescan_meta = dict(self.last_scan_meta or {})

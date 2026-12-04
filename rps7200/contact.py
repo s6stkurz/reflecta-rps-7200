@@ -377,6 +377,79 @@ def scan_scales(default: Sequence[float], common: Common, film: str,
 
 
 @dataclass(frozen=True)
+class LookExposure:
+    """What the look prescan -- an RGB pass at 300 dpi, 16-bit -- is sent so
+    that its pixels are the ones the roll's scan will hold.
+
+    ``scales`` are what is sent (scales of the device's base exposure, R, G,
+    B), ``blue_gain`` the gain blue is written at where its exposure has to
+    stand at the scanner's shortest (None otherwise: the device's own), and
+    ``counts`` the three timer values. ``taken`` is what the *picture* sees
+    of them -- the factor from a pixel at the base exposure to a pixel of the
+    look, blue's lowered gain included -- which is what `frame_stats` and
+    `to_base` divide by, so the look is read back as fractions of the base
+    exposure like the walk's own prescan. ``capped`` says per channel that the
+    look could not reach what the scan will see (``response``): it was held at
+    the timer's top, or black and white's cap, and the look is dimmer than the
+    scan will be there, said and never hidden. ``notes`` are the driver's
+    own lines about blue's floor.
+    """
+
+    scales: tuple[float, ...]
+    blue_gain: int | None
+    counts: tuple[int, ...]
+    taken: tuple[float, ...]
+    capped: tuple[bool, ...]
+    notes: tuple[str, ...] = field(default=())
+
+
+def look_scales(exposure: Exposure, *,
+                base_exposure: Sequence[int] = DirectScanner.BASE_EXPOSURE,
+                base_gain: int = BLUE_GAIN_DEVICE) -> LookExposure:
+    """The exposure of an RGB prescan that shows what ``exposure``'s scan will
+    hold.
+
+    The scan is RGBI where infrared is on, and blue then returns
+    ``exposure.blue_ratio`` times brighter than in an RGB pass at the same
+    exposure -- the headroom metering aims blue lower for -- and its gain
+    may be lowered. The look is an RGB pass, so it is sent the exposure whose
+    *pixel factor* is the scan's: ``exposure.response`` per channel, which
+    already holds that ratio and blue's gain. For red and green that is the
+    scale itself. For blue it is the scan's scale times the ratio, held to
+    the timer's top (`exposure_ceiling`) -- where it cannot reach, the
+    channel is ``capped`` -- and to blue's floor, with its gain lowered
+    exactly as the scan's would be (`DirectScanner.metering_floor`). The
+    device's own gain is kept unless the floor forces it down.
+
+    Without infrared and with blue's gain left alone the response *is* the
+    scale sent, and so is the look's: the same scales, the same gain.
+    """
+    ceilings = [exposure_ceiling(exposure.film, c, base_exposure[c])
+                for c in range(3)]
+    if not exposure.infrared:
+        # The scan is RGB: the look is the scan's own exposure, gain and all.
+        taken = tuple(float(v) for v in exposure.response[:3])
+        return LookExposure(
+            scales=tuple(float(v) for v in exposure.scales[:3]),
+            blue_gain=exposure.blue_gain,
+            counts=tuple(int(v) for v in exposure.counts[:3]),
+            taken=taken, capped=(False, False, False))
+    wanted = [float(v) for v in exposure.response[:3]]
+    sent = [max(0.01, min(ceilings[c], wanted[c])) for c in range(3)]
+    capped = [wanted[c] > ceilings[c] * (1 + 1e-9) for c in range(3)]
+    sent, blue_gain, _short, notes = DirectScanner.metering_floor(
+        sent, base_exposure, base_gain, target=EXPOSURE_TARGET, infrared=False)
+    gain_factor = (blue_gain_response(blue_gain) / blue_gain_response(base_gain)
+                   if blue_gain is not None else 1.0)
+    taken = (sent[0], sent[1], sent[2] * gain_factor)
+    counts = tuple(
+        int(min(65535, round(base_exposure[c] * sent[c]))) for c in range(3))
+    return LookExposure(
+        scales=tuple(sent[:3]), blue_gain=blue_gain, counts=counts,
+        taken=taken, capped=tuple(capped), notes=tuple(notes))
+
+
+@dataclass(frozen=True)
 class Verdict:
     """What an exposure does to one frame.
 

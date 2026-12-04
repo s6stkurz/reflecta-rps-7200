@@ -521,3 +521,127 @@ def test_a_render_of_a_pooled_roll_does_not_depend_on_the_slider_for_its_cuts():
     first = contact.display_cuts(stats, default)
     again = contact.display_cuts(stats, default)
     assert (first == again).all()
+
+
+# -- the look: an RGB prescan that shows what the RGBI scan will hold ------------
+
+
+def _exposure(film, infrared, default, **common):
+    return contact.scan_scales(default, contact.Common(**common), film, infrared)
+
+
+def test_a_negative_scanned_rgbi_looks_at_blue_as_much_brighter_as_the_scan_holds_it():
+    """The scan's blue returns `blue_rgbi_headroom` times brighter than an RGB
+    pass's at the same exposure; the look is an RGB pass, so blue is sent that
+    much more exposure, and R and G are as the scan's."""
+    exposure = _exposure(FILM_NEGATIVE, True, (1.5, 2.0, 0.8))
+    look = contact.look_scales(exposure)
+    ratio = blue_rgbi_headroom(FILM_NEGATIVE)
+    assert exposure.blue_ratio == ratio
+    assert look.scales[0] == pytest.approx(1.5)
+    assert look.scales[1] == pytest.approx(2.0)
+    assert look.scales[2] == pytest.approx(0.8 * ratio)
+    assert look.blue_gain is None, "the device's own gain, nothing forced it"
+    assert look.capped == (False, False, False)
+    assert look.counts == tuple(round(b * s) for b, s in zip(BASE[:3],
+                                                              look.scales))
+    # What the picture sees is the scan's own response.
+    assert look.taken == pytest.approx(exposure.response)
+
+
+def test_a_slide_scanned_rgbi_with_blue_at_its_floor_is_looked_at_through_the_floor_too():
+    """Blue at the floor with its gain lowered in the scan: the look has the
+    same pixel factor from a higher exposure and the device's own gain."""
+    # Blue so thin that the scan holds it at the scanner's shortest exposure.
+    exposure = _exposure(FILM_POSITIVE, True, (0.5, 0.5, 0.5 * 0.9 / 24))
+    assert exposure.limited[2] == "floor" and exposure.blue_gain is not None
+    look = contact.look_scales(exposure)
+    # Pixel factor equal to the scan's: floor * ratio * gain factor.
+    assert look.taken[2] == pytest.approx(exposure.response[2], rel=1e-6)
+    assert look.scales[2] * BASE[2] >= BLUE_EXPOSURE_FLOOR - 1
+    # The look needs no lowered gain where its own exposure reaches.
+    assert look.blue_gain is None
+    assert look.scales[2] == pytest.approx(exposure.response[2])
+
+
+def test_a_negative_scanned_rgb_is_looked_at_with_the_scans_own_exposure():
+    exposure = _exposure(FILM_NEGATIVE, False, (1.5, 2.0, 0.6), overall=0.5)
+    look = contact.look_scales(exposure)
+    assert look.scales == exposure.scales
+    assert look.blue_gain == exposure.blue_gain
+    assert look.counts == exposure.counts
+    assert look.taken == pytest.approx(exposure.response)
+    assert look.capped == (False, False, False)
+
+
+def test_without_infrared_a_blue_held_at_its_floor_keeps_the_scans_lowered_gain():
+    exposure = _exposure(FILM_NEGATIVE, False, (1.0, 1.0, 0.2))
+    assert exposure.blue_gain is not None
+    look = contact.look_scales(exposure)
+    assert look.blue_gain == exposure.blue_gain
+    assert look.scales[2] * BASE[2] == pytest.approx(BLUE_EXPOSURE_FLOOR, abs=1)
+    assert look.taken[2] == pytest.approx(
+        look.scales[2] * blue_gain_response(exposure.blue_gain)
+        / blue_gain_response(BLUE_GAIN_DEVICE))
+
+
+def test_a_look_that_would_want_blue_past_the_timer_is_capped_and_says_so():
+    """A negative's blue at 8x in RGBI is a pixel factor of 40: the RGB
+    timer's top is 10.07x, so the look cannot reach it."""
+    exposure = _exposure(FILM_NEGATIVE, True, (1.0, 1.0, 8.0))
+    look = contact.look_scales(exposure)
+    top = exposure_ceiling(FILM_NEGATIVE, 2, BASE[2])
+    assert look.capped == (False, False, True)
+    assert look.scales[2] == pytest.approx(top)
+    assert look.taken[2] == pytest.approx(top) and look.taken[2] < exposure.response[2]
+    assert look.counts[2] == 65535
+
+
+def test_black_and_white_is_held_to_its_cap_in_the_look_as_in_the_scan():
+    exposure = _exposure(FILM_BW, False, (2.0, 20.0, 20.0))
+    look = contact.look_scales(exposure)
+    for c in (1, 2):
+        assert look.counts[c] <= (62000, 55600)[c - 1] + 1
+    # And where the look would want more than the cap -- RGBI is refused for
+    # B&W, so this is an RGB scan wanting what it is not given.
+    assert look.capped == (False, False, False)
+
+
+def test_the_look_round_trips_through_to_base_where_it_is_not_capped():
+    """A picture at the base exposure, looked at and read back through
+    `to_base` with the look's taken scales, is the same picture, and the
+    scan's response lifts it to the scan's pixels."""
+    exposure = _exposure(FILM_NEGATIVE, True, (1.2, 1.7, 0.9))
+    look = contact.look_scales(exposure)
+    base = picture((0.05, 0.04, 0.03))
+    looked = np.clip(base * np.asarray(look.taken), 0.0, 1.0)
+    as_16_bit = np.rint(looked * 65535).astype(np.uint16)
+    back = contact.to_base(as_16_bit, look.taken)
+    assert back == pytest.approx(base, abs=2e-5)
+    scan = back * np.asarray(exposure.response, dtype=np.float32)
+    assert scan == pytest.approx(
+        np.clip(base * np.asarray(exposure.response), 0, None), abs=2e-4)
+    # And the pixels read straight off the look are the scan's.
+    assert as_16_bit / 65535.0 == pytest.approx(
+        looked, abs=1e-4)
+
+
+def test_a_look_agrees_with_the_walks_own_prescan_about_a_frame():
+    """The same frame read from a look and from the 8-bit prescan decides the
+    same default exposure, to the 8-bit prescan's own coarseness."""
+    base = picture((0.04, 0.05, 0.02), side=80)
+    walk = np.rint(base * 255).astype(np.uint8)
+    exposure = _exposure(FILM_NEGATIVE, True, (3.0, 3.0, 1.0))
+    look = contact.look_scales(exposure)
+    looked = np.rint(np.clip(base * np.asarray(look.taken), 0, 1) * 65535
+                     ).astype(np.uint16)
+    from_walk = contact.frame_stats(walk)
+    from_look = contact.frame_stats(looked, look.taken)
+    # Each at its own exposure: the look's level over what it was taken at is
+    # the picture's level at the base exposure, the prescan's as it stands.
+    for c in range(3):
+        assert from_look.levels[c] / look.taken[c] == pytest.approx(
+            from_walk.levels[c], rel=0.1)
+    assert (contact.judge(from_look, exposure).levels
+            == pytest.approx(contact.judge(from_walk, exposure).levels,
+                             abs=0.08))

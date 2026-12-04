@@ -3454,3 +3454,61 @@ def test_a_demo_roll_scanned_at_the_sheets_exposure_through_the_session(
     probes = [r for r in library.entries(tmp_path / "lib")
               if "probe" in r["tags"]]
     assert probes == [], "a fixed roll meters nothing"
+
+
+# -- the look prescan: a framing pass at an exposure and a depth -------------
+
+
+def test_a_demo_prescan_takes_what_the_drivers_takes_and_defaults_alike():
+    """The stand-in stands where the driver stands: the same parameters, the
+    same defaults, so a call written for one reaches the other."""
+    from rps7200.direct import DirectScanner
+
+    real = inspect.signature(DirectScanner.prescan).parameters
+    demo = inspect.signature(DemoScanner.prescan).parameters
+    for name in ("exposure_scale", "depth", "metering"):
+        assert name in real and name in demo, name
+        assert real[name].default == demo[name].default, name
+
+
+def test_a_prescan_with_no_exposure_asked_is_the_stored_picture_as_it_was(
+        tmp_path):
+    """The default is what every walk takes: nothing about it moves where
+    no exposure is asked -- not the pixels, not the record."""
+    calibrated_entry(tmp_path, dpi=300)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    plain, _ = s.prescan(resolution=300)
+    plain_meta = dict(s.last_scan_meta)
+    again, _ = s.prescan(resolution=300, exposure_scale=1.0, depth=DEPTH_8)
+    again_meta = dict(s.last_scan_meta)
+    s.close()
+    assert plain.dtype == np.uint8 and np.array_equal(plain, again)
+    assert "metering" not in plain_meta
+    for key in ("duration_s", "started_utc", "host_load"):
+        plain_meta.pop(key, None)
+        again_meta.pop(key, None)
+    assert plain_meta == again_meta
+
+
+def test_a_look_prescan_is_exposed_by_what_it_is_sent_and_is_16_bit(tmp_path):
+    from rps7200.protocol import DEPTH_16
+
+    calibrated_entry(tmp_path, dpi=300)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    base, _ = s.prescan(resolution=300, exposure_scale=(1.0, 1.0, 1.0),
+                        depth=DEPTH_16)
+    record = {"method": "fixed", "scales": [1.5, 1.5, 1.5], "blue_gain": None,
+              "limited": ["", "", ""]}
+    brighter, _ = s.prescan(resolution=300, exposure_scale=(1.5, 1.5, 1.5),
+                            depth=DEPTH_16, metering=record)
+    meta = dict(s.last_scan_meta)
+    s.close()
+    assert base.dtype == np.uint16 and brighter.dtype == np.uint16
+    assert meta["depth"] == 16
+    assert meta["metering"]["simulated"] is True
+    assert meta["metering"]["scales"] == [1.5, 1.5, 1.5]
+    # the sensor is linear about its dark level: more exposure, more signal
+    assert brighter.mean() > base.mean() * 1.2
+    assert brighter.mean() < base.mean() * 1.8

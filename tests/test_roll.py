@@ -3796,6 +3796,68 @@ def test_every_other_meter_sends_the_commands_it_always_did(
     assert digest == UNCHANGED_COMMANDS[(film, infrared, meter)]
 
 
+#: The same, for a WALK (`dry_run`), taken from the code at revision 17 before
+#: the look prescan's `prescan_exposure` existed: three frames with no
+#: correcting, and the first and third of three with the middle one named as
+#: chosen blank. A walk's prescan sends no exposure, so film and infrared make
+#: no difference to it.
+UNCHANGED_WALK_COMMANDS = {
+    "three frames": "6a706b63121ee923",
+    "frames 1 and 3, 2 taken blank": "182d2fcd513eb754",
+}
+
+
+@pytest.mark.parametrize("film, infrared", [("negative", True),
+                                             ("positive", True),
+                                             ("negative", False)])
+def test_a_walk_sends_the_commands_it_always_did(monkeypatch, film, infrared):
+    import hashlib
+
+    _s, device, _out = _roll_on_device(
+        monkeypatch, meter=METER_NONE, frames=3, film=film,
+        infrared=infrared, dry_run=True)
+    digest = hashlib.sha256(json.dumps(
+        [(op, data.hex()) for op, data in device.sent]).encode()
+        ).hexdigest()[:16]
+    assert digest == UNCHANGED_WALK_COMMANDS["three frames"]
+
+
+def test_a_walk_of_chosen_frames_sends_the_commands_it_always_did(monkeypatch):
+    import hashlib
+
+    from conftest import scanner_at_commands
+
+    scanner, device = scanner_at_commands(monkeypatch)
+    out = list(scanner.scan_roll(
+        frames=3, resolution=300, infrared=True, meter=METER_NONE,
+        shading=False, keep_raw=False, dry_run=True, only=(0, 2),
+        take_blank=(1,)))
+    assert len(out) == 2
+    digest = hashlib.sha256(json.dumps(
+        [(op, data.hex()) for op, data in device.sent]).encode()
+        ).hexdigest()[:16]
+    assert digest == UNCHANGED_WALK_COMMANDS["frames 1 and 3, 2 taken blank"]
+
+
+def test_a_look_walk_changes_only_what_its_prescans_are_exposed_with(
+        monkeypatch):
+    """The same walk with a look exposure differs from the ordinary walk by
+    each prescan's GAIN/OFFSET (exposure and blue's gain) and its depth,
+    and by nothing else: the same opcodes in the same order."""
+    _s, plain, _ = _roll_on_device(monkeypatch, meter=METER_NONE, frames=3,
+                                   dry_run=True)
+    _s, looked, outs = _roll_on_device(
+        monkeypatch, meter=METER_NONE, frames=3, dry_run=True,
+        prescan_exposure=(2.0, 3.0, 4.0), prescan_depth=protocol.DEPTH_16,
+        prescan_metering={"method": METER_FIXED, "blue_gain": None})
+    assert [op for op, _ in looked.sent] == [op for op, _ in plain.sent]
+    assert all(f.prescan.dtype.itemsize == 2 for f in outs)
+    assert _written(looked) != _written(plain)
+    base = DeviceAtCommands.EXPOSURE
+    assert {tuple(e) for e, _ in _written(looked)} == {
+        tuple(round(b * s) for b, s in zip(base, (2.0, 3.0, 4.0)))}
+
+
 @pytest.mark.parametrize("green, floor_gain", [
     (0.9, False),     # 5855 counts: blue rejoins green and is above the floor
     (0.3, True),      # 1952 counts: under it, so held there and the gain lowered

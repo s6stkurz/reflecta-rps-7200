@@ -88,6 +88,7 @@ from .protocol import (
     SLIDE_INIT,
     ScanParameters,
     Settings,
+    _is_unity,
     say,
     units_for_param,
 )
@@ -761,6 +762,8 @@ class DemoScanner:
     def prescan(
         self, resolution: int = 300, frame: Any = None, keep_raw: bool = False,
         film: str = "negative", shading: bool = True,
+        exposure_scale: Any = 1.0, depth: int = DEPTH_8,
+        metering: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, ScanParameters]:
         """A framing pass, as the real one takes it: RGB, 8-bit, whole window.
 
@@ -768,6 +771,13 @@ class DemoScanner:
         now reaches; corrected unless ``shading=False``; and refused, like a
         scan, where there is no film in the transport. An 8-bit pass comes
         back 8-bit, whatever the stored picture was.
+
+        ``exposure_scale``, ``depth`` and ``metering`` are the driver's, for
+        the contact sheet's look prescan: the pass at an exposure and depth
+        of its own, with the record that says so. Set, the pass is exposed
+        as `scan` exposes one (`_exposure_of`: the stored picture at the
+        device's base, scaled by what is sent over it); unset -- every other
+        framing pass -- it is the stored picture as it always was.
         """
         frame = frame or FULL_FRAME
         # The driver's refusals, then the transport's, in that order: the
@@ -788,15 +798,30 @@ class DemoScanner:
         source = self._stored("prescan", film, 3)
         self._work(estimate_seconds(resolution, False),
                    lines=self._lines_read(source, resolution, channels=3))
-        image, meta = self._take("prescan", film, resolution, channels=3,
-                                 depth=8, shading=shading, keep_raw=keep_raw,
-                                 passes=ONE_PASS_COLOR, source=source)
-        meta.update(self._settings_meta(1.0, metered=False, fast=False),
-                    resolution_dpi=resolution, film=film, depth=8,
+        bits = 8 if depth == DEPTH_8 else 16
+        looking = not _is_unity(exposure_scale) or metering is not None
+        settings = (self.pass_settings(self.get_gain_offset(), exposure_scale,
+                                       metering) if looking else None)
+        image, meta = self._take(
+            "prescan", film, resolution, channels=3, depth=bits,
+            shading=shading, keep_raw=keep_raw, passes=ONE_PASS_COLOR,
+            source=source,
+            exposure=(self._exposure_of(exposure_scale, settings, metering,
+                                        film, 3, source)
+                      if settings is not None else None))
+        meta.update(self._settings_meta(
+                        exposure_scale if looking else 1.0,
+                        metered=exposure_was_metered(False, metering),
+                        fast=False, settings=settings),
+                    resolution_dpi=resolution, film=film, depth=bits,
                     frame=list(frame), started_utc=started_utc,
                     duration_s=round(time.monotonic() - started, 1),
                     host_load=hostload.during(load_since))
         self._moves_into(meta)
+        if metering is not None:
+            # As `scan` records a record handed in, marked for the reason it
+            # marks one: the stand-in's pass is not film.
+            meta["metering"] = dict(metering, simulated=True)
         self.last_scan_meta = dict(meta)
         return image, ScanParameters(
             width=meta["width"], lines=meta["height"],

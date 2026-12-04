@@ -60,10 +60,12 @@ from .console import DeferredInterrupt
 from .direct import (
     METER_EACH,
     METER_FIXED,
+    METER_NONE,
     METER_ONCE,
     ROLL_METER_MODES,
     ColourPass,
     DirectScanner,
+    blue_gain_response,
     library_named,
     locks_white_balance,
     raw_bytes_disagree,
@@ -84,6 +86,7 @@ from .library import FilmNotes
 from .merge import merge_infrared
 from .mono import MONO_CHANNEL, infrared_left_out, to_monochrome, wants_mono
 from .protocol import (
+    DEPTH_16,
     MM_PER_COMMAND,
     MM_PER_UNIT,
     DeviceSuspect,
@@ -1036,6 +1039,113 @@ def walked_prescan_entries(folder, records, library_root,
             joined[number] = key
     out.update({n: joined[n][1] for n in missing if n in joined})
     return out
+
+
+def _same_folder(a: Any, b: Any) -> bool:
+    """Whether two paths name one folder, as the roll readers compare them:
+    resolved, and folded where the filesystem folds case."""
+    try:
+        return (os.path.normcase(str(Path(a).resolve()))
+                == os.path.normcase(str(Path(b).resolve())))
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def look_prescans(library_root: Any, folder: Any,
+                  walk_id: str | None) -> dict[int, Path]:
+    """The library entry of each place's newest look prescan of one walk, by
+    place: what a contact sheet reopened shows in place of its predictions.
+
+    A look prescan (`Look`, `LOOK_KIND`) is found by its `roll_membership` --
+    kind, folder and place -- and by the walk it looked again at
+    (`extra.look.walk_id`), never by a place alone: a walk made again over
+    the same strip has other pictures at the same places. A folder is the one
+    named, resolved; an entry whose folder is no longer there -- the roll was
+    renamed or moved since -- is taken for the walk's too, since the walk's id
+    went with the folder. The newest of a place wins (entry ids start with
+    their time), a walk's own prescan and its frames never: they are other
+    kinds. None, and nothing found, for a walk with no id.
+
+    Read from the entries' records, the few the library's own index names by
+    the tag every look prescan carries -- not every record in the library --
+    and from them all where that index cannot be read.
+    """
+    out: dict[int, Path] = {}
+    if not isinstance(walk_id, str) or not walk_id or library_root is None:
+        return out
+    root = Path(library_root)
+    if not root.is_dir():
+        return out
+    candidates: list[Path] = []
+    try:
+        rows = json.loads((root / library.INDEX).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        rows = None
+    if isinstance(rows, list):
+        for row in rows:
+            if (isinstance(row, dict) and LOOK_KIND in (row.get("tags") or ())
+                    and row.get("id")):
+                candidates.append(root / str(row["id"]))
+    else:
+        candidates = [p.parent for p in sorted(root.glob("*/scan.json"))]
+    newest: dict[int, str] = {}
+    for entry in candidates:
+        record = library._read_record(entry)
+        if record is None or LOOK_KIND not in (record.get("tags") or ()):
+            continue
+        extra = record.get("extra") or {}
+        member = extra.get("roll_membership")
+        said = extra.get("look")
+        if (not isinstance(member, dict) or member.get("kind") != LOOK_KIND
+                or not isinstance(said, dict)
+                or said.get("walk_id") != walk_id
+                or not isinstance(member.get("number"), int)):
+            continue
+        there = member.get("folder")
+        if not (there and (_same_folder(there, folder)
+                           or not Path(str(there)).exists())):
+            continue
+        number = int(member["number"])
+        # Ids start with the UTC time: the later of two is the greater.
+        if number not in newest or entry.name > newest[number]:
+            newest[number] = entry.name
+            out[number] = entry
+    return out
+
+
+def look_number(strip: StripPlace | None, place: int) -> int:
+    """The number a look prescan's place carries across its roll, **without
+    giving one**: `StripPlace.number` writes the roll's index where a place
+    lies past a closed strip's numbers, and a look writes nothing. Inside
+    the strip's numbers it is the number the walk gave (``first + place -
+    1``); past them, the extra the walk was given where it was (``extra``);
+    and past them with none -- the stub past "Strip ends here", a place the
+    walk never numbered -- its place, as a walk's prescan there keeps it.
+    """
+    place = int(place)
+    if strip is None:
+        return place
+    if strip.within(place):
+        return strip.first + place - 1
+    return int(strip.extra.get(place, place))
+
+
+def look_space(frames: int, prescan_resolution: int, *,
+               library_root: Any = None, spool: Any = None
+               ) -> list[tuple[Path, int]]:
+    """Where a look of ``frames`` places goes, and at most how much each
+    takes: each prescan filed in the library, 16 bits -- its decode and its
+    raw bytes, `ENTRY_EXTRA` more -- and, in debug filing's spool, that pass
+    until it is filed and the passes only debug filing keeps. Nothing goes
+    into the strip folder or the output folder. A place that is None takes
+    nothing."""
+    one = frame_bytes(prescan_resolution, False)
+    needs: list[tuple[Path, int]] = []
+    if library_root is not None:
+        needs.append((Path(library_root), frames * (2 * one + ENTRY_EXTRA)))
+    if spool is not None:
+        needs.append((Path(spool), frames * 2 * one * (2 + SPOOLED_A_FRAME)))
+    return needs
 
 
 def prescan_arrangement(manifest: dict, record: dict) -> tuple[int, bool]:
@@ -5429,6 +5539,52 @@ class Roll:
     rest_from: int | None = None
 
 
+#: What a look prescan's `roll_membership` says it is, beside "frame",
+#: "prescan" and "infrared pass". Every reader that joins entries to a roll by
+#: kind compares for one of those and so passes over this (tests/test_look.py
+#: holds each of them to it); never take it for a walk's prescan -- that is the
+#: failure `roll_membership`'s own note is about.
+LOOK_KIND = "look prescan"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Look:
+    """Walk a strip again taking each chosen place's prescan at the exposure
+    the contact sheet decided, in 16 bits, to show what the roll will hold.
+
+    Not a `Roll`, because nearly everything a `Roll` writes is exactly what a
+    look must not touch: a walk's records, its prescan files, a strip's claim.
+    A look files each prescan in the library -- raw bytes, reference and mask
+    like any pass -- and writes **nothing** in the strip folder (it would be
+    called "in use" by `folder_in_use`); it moves the film by whole-frame
+    advances and the seek only, never a sub-frame SLIDE. Its pictures go back
+    to the window as results of kind ``"look"``, never ``"prescan"``.
+    """
+
+    #: The strip's folder, as a walk's: the walk it looks again at.
+    out: str
+    #: The places to take, as `Roll.only` numbers them (1-based places on the
+    #: strip). The walk found a picture at each.
+    numbers: tuple[int, ...]
+    #: R, G, B scales to send -- an RGB pass's, `rps7200.contact.look_scales`.
+    exposure_scale: tuple[float, ...]
+    #: The decision behind them for `DirectScanner.fixed_exposure_record`:
+    #: ``blue_gain`` (None where blue's exposure reaches), ``limited``, and
+    #: the sheet's ``rule``, ``overall`` and ``channels`` for the record.
+    exposure: dict[str, Any] | None = None
+    film: str = "negative"
+    #: Whether the roll this is a look for is scanned with infrared: not
+    #: what the look does (it is RGB), what its record says it stands for.
+    infrared: bool = True
+    prescan_resolution: int = 300
+    #: The walk's `walk_id`, which the look is filed under and found by;
+    #: refused before the film moves where the folder's walk is another.
+    walk_id: str | None = None
+    name: str = ""
+    notes: FilmNotes = field(default_factory=FilmNotes)
+    tags: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True, kw_only=True)
 class Move:
     """Move the film without scanning anything.
@@ -5445,7 +5601,7 @@ class Move:
     units: float = 0.0                       # + towards the end of the film
 
 
-Job = Calibrate | Prescan | Scan | Roll | Move
+Job = Calibrate | Prescan | Scan | Roll | Look | Move
 
 
 @dataclass(frozen=True)
@@ -7471,7 +7627,8 @@ class ScanSession:
         # -- costs that copy, as a negative's always has: the frames after it
         # are safe in the library, and `_room_for` catches a full output
         # disk before every frame.
-        if filing.failed and isinstance(owner, Roll) and owner is self._current:
+        if (filing.failed and isinstance(owner, (Roll, Look))
+                and owner is self._current):
             # A disk that is full, or a library that has gone, fails every
             # frame after this one the same way. Scanning on spent the rest
             # of the roll's film and time on pictures that were then thrown
@@ -7535,6 +7692,8 @@ class ScanSession:
                 # Stopped, short, refused or failed: the rest is not begun.
                 return note
             return self._rest_of_strip(job, place)
+        elif isinstance(job, Look):
+            return self._look(job, place)
         elif isinstance(job, Move):
             return self._move(job)
         else:
@@ -7591,6 +7750,8 @@ class ScanSession:
             self._room(job, what, needs)
             return None
         place = None
+        if isinstance(job, Look):
+            return self._look_preflight(job, what, refused)
         if isinstance(job, Roll):
             place = self._roll_place(job)
             # A new strip's folder is made below its roll's, which may not
@@ -7673,6 +7834,7 @@ class ScanSession:
         tight, _ = check_space([*(needs if warn is None else warn), *queued],
                                SPACE_WARN)
         noun = ("the walk" if getattr(job, "dry_run", False)
+                else "the look walk" if isinstance(job, Look)
                 else "the roll" if isinstance(job, Roll)
                 else "the calibration" if isinstance(job, Calibrate)
                 else "this prescan" if isinstance(job, Prescan)
@@ -7763,10 +7925,18 @@ class ScanSession:
         else:
             out = roll_dir(self.rolls, job.name)
             name = recorded_roll_name(out) or out.name
+        return self._place_in(out, name, what="walk" if job.dry_run else "roll")
+
+    def _place_in(self, out: Path, name: str, *, what: str) -> RollPlace:
+        """The place of a roll or walk that goes into ``out``, a folder there
+        is (or will be): which strip of its roll it is, if it is one, and the
+        label its entries carry. Refused, before anything moves, for a roll of
+        strips' own folder and for a strip outside its roll -- `_roll_place`'s
+        own check, which a look walk's folder is held to as well."""
         if library.roll_kind(out) == "strips":
             raise RollIsStrips(
                 f"{out.name} is a roll of strips: a "
-                f"{'walk' if job.dry_run else 'roll'} goes into one of its "
+                f"{what} goes into one of its "
                 "strips, or starts its next one. Nothing was moved.")
         strip = place_of(out, live=self.live_manifest)
         if strip is not None:
@@ -7810,7 +7980,7 @@ class ScanSession:
                           colour_pass=True, spool=spool,
                           prescan_resolution=job.prescan_resolution)
 
-    def _longest_paths(self, job: Prescan | Scan | Roll,
+    def _longest_paths(self, job: Prescan | Scan | Roll | Look,
                        place: RollPlace | None) -> list[Path]:
         """The longest path each place this job writes in can be given.
 
@@ -7823,6 +7993,30 @@ class ScanSession:
         temporary folder instead, and refusing a roll for it refused one
         whose every frame the library would take.
         """
+        if isinstance(job, Look):
+            # Only its entries: a look writes nothing in the strip's folder
+            # and delivers no copy (`_look`).
+            assert place is not None
+            labelled = LAST_PLAUSIBLE_POSITION + 1
+            held = place.strip or place.plan
+            if held is not None:
+                try:
+                    given = highest_given(held.roll_folder,
+                                          live=self.live_manifest)
+                except ValueError:
+                    given = 0
+                labelled = max(held.first - 1, given) + labelled
+            meta = {"resolution_dpi": job.prescan_resolution,
+                    "film": job.film, "channels": 3}
+            found: list[Path] = []
+            if self.root is not None:
+                found.append(entry_bound(self.root, library.entry_id(
+                    meta, replace(job.notes, frame=roll_frame_label(
+                        place.name, labelled)), datetime.now(timezone.utc))))
+            spool = self._spool_place()
+            if spool is not None:
+                found.append(spool_bound(spool))
+            return found
         number, roll, notes = 0, "", job.notes
         resolution, infrared = job.resolution, False
         walk = isinstance(job, Roll) and job.dry_run
@@ -8383,6 +8577,262 @@ class ScanSession:
             return (f"moved {say_distance(sign * moved)}{how} -- the frame counter "
                     "does not see this; prescan to check it landed")
         return "nothing to move"
+
+    # -- the look walk -------------------------------------------------------
+
+    def _look_place(self, job: Look) -> RollPlace:
+        """The folder a look walk goes into and the label its entries carry:
+        the strip the walk it looks again at is in, never a new one."""
+        out = Path(job.out)
+        name = job.name or recorded_roll_name(out) or out.name
+        return self._place_in(out, name, what="look walk")
+
+    def _look_checked(self, job: Look) -> tuple[list[int], str]:
+        """What a look refuses for certain before anything moves -- in words,
+        on the failed-job path: ``(places, walk_id)``.
+
+        The places must be ones a strip has; the exposure three positive
+        numbers (`DirectScanner.fixed_scales`) that no timer would wrap; the
+        film known and, where the roll scans infrared, not blind to it. And
+        the folder must hold a walk with an id, the one asked for where the
+        job names one: a look is filed under its walk, and found by it.
+        """
+        places = sorted({int(n) for n in job.numbers})
+        if not places:
+            raise ValueError("no frame was chosen to look at again. "
+                             "Nothing was moved.")
+        for n in places:
+            if n < 1 or not plausible(n - 1):
+                raise ValueError(
+                    f"frame {n} is no place on a strip: a strip has at most "
+                    f"{LAST_PLAUSIBLE_POSITION + 1}. Nothing was moved.")
+        scales = DirectScanner.fixed_scales(METER_FIXED, job.exposure_scale)
+        assert scales is not None
+        # Against the device's own base, which the driver checks again against
+        # what it reports: a count the timer would wrap, refused in the same
+        # words before the film is wound to the first place.
+        DirectScanner.fixed_exposure_record(
+            scales, job.exposure, film=job.film, infrared=False,
+            base_exposure=DirectScanner.BASE_EXPOSURE, base_gain=())
+        locks_white_balance(job.film)
+        if job.infrared and not supports_infrared(job.film):
+            raise ValueError(
+                f"infrared is blind to {job.film}: the roll this looks "
+                "ahead for would hand back the picture rather than the "
+                "dust. Nothing was moved.")
+        out = Path(job.out)
+        survey = out / "survey.json"
+        if not survey.is_file() and self.live_manifest(survey) is None:
+            raise ValueError(
+                f"{out} holds no walk to look again at: a look takes its "
+                "places from a walked strip. Nothing was moved.")
+        try:
+            walk = _manifest_now(survey, self.live_manifest)
+        except ValueError as exc:
+            raise ValueError(f"the walk in {out} cannot be read ({exc}). "
+                             "Nothing was moved.") from exc
+        walk_id = walk.get("walk_id")
+        if not isinstance(walk_id, str) or not walk_id:
+            raise ValueError(
+                f"the walk in {out} is from before walks had an id, which a "
+                "look is filed under and found by: walk the strip again. "
+                "Nothing was moved.")
+        if job.walk_id is not None and job.walk_id != walk_id:
+            raise ValueError(
+                f"the walk in {out} is not the one the sheet shows -- it was "
+                "walked again since. Reopen the roll. Nothing was moved.")
+        return places, walk_id
+
+    def _look_preflight(self, job: Look, what: str, refused: list[str]
+                        ) -> RollPlace:
+        """`_preflight`'s share for a look: what is refused for certain, the
+        folders and paths it files into, and the room its entries take --
+        before the film moves."""
+        places, _walk_id = self._look_checked(job)
+        place = self._look_place(job)
+        refused.append(storage.missing_root(self._roll_root(place.out)) or "")
+        refused = [said for said in refused if said]
+        if refused:
+            raise storage.DriveMissing(f"{what}: " + "; ".join(refused))
+        too_long = storage.longest_too_long(self._longest_paths(job, place))
+        if too_long:
+            raise OSError(f"{what}: " + "; ".join(too_long))
+        needs = look_space(len(places), job.prescan_resolution,
+                           library_root=self.root, spool=self._spool_place())
+        self._room(job, what, needs)
+        return place
+
+    def _look(self, job: Look, place: RollPlace | None = None) -> str | None:
+        """Walk the strip again, taking each place's prescan at the sheet's
+        exposure, 16-bit, and file it as a look prescan.
+
+        The driver's own walk (`DirectScanner.scan_roll`, ``dry_run``) with
+        no correcting and no positions, so nothing aims or holds and no
+        sub-frame SLIDE is sent -- the seek's whole-frame moves and the
+        advances between places only. Each prescan is delivered as a result of
+        kind ``"look"`` and filed in the library under its own `roll_membership`
+        (`LOOK_KIND`), carrying the walk it looks again at and what it was
+        taken at; **nothing is written in the strip folder**, no manifest and no
+        prescan file, so the folder reads as it did and `folder_in_use` finds
+        it free. The strip is held by the roll's lock as a walk's is.
+        """
+        places, walk_id = self._look_checked(job)
+        out, name, strip, _plan = (place if place is not None
+                                   else self._look_place(job))
+        self._unknown_said = set()
+        lock = library.lock_folder(out)
+        had = locks.key(lock) in self._roll_locks
+        self._hold_roll(lock)
+        try:
+            if strip is not None:
+                fresh = place_of(out, live=self.live_manifest)
+                if fresh is not None:
+                    strip = fresh
+                strip.live = self.live_manifest
+        except BaseException:
+            if not had:
+                self.let_go_of_roll(lock)
+            raise
+
+        def at(n: int) -> str:
+            return place_said(strip, n)
+
+        first = places[0] - 1
+        seek(self._scanner, first, say=lambda m: self._emit("log", text=m),
+             said=at)
+        self._emit("transport", done=first)
+        if self._stop.is_set():
+            return (f"stopped with the film on {at(first + 1)}, before "
+                    "anything was looked at")
+        # The exposure as the device will take it: the sheet's decision on
+        # the device's own base (a READ GAIN/OFFSET, as a roll's first command
+        # is), with blue's lowered gain where its exposure is at the floor,
+        # and what the pictures hold of it -- the factor from a pixel at the
+        # base exposure -- which is what the sheet divides them by.
+        base = self._scanner.get_gain_offset()
+        scales, record = DirectScanner.fixed_exposure_record(
+            job.exposure_scale, job.exposure, film=job.film, infrared=False,
+            base_exposure=base.exposure, base_gain=base.gain)
+        blue_gain = record.get("blue_gain")
+        gain_factor = (blue_gain_response(blue_gain)
+                       / blue_gain_response(base.gain[2])
+                       if blue_gain is not None and len(base.gain) > 2 else 1.0)
+        taken = [float(scales[0]), float(scales[1]),
+                 float(scales[2]) * gain_factor]
+        looked = {
+            "walk_id": walk_id,
+            "exposure_scale": [float(v) for v in scales],
+            "taken_scales": taken,
+            "decision": {k: v for k, v in (job.exposure or {}).items()},
+            "infrared": bool(job.infrared),
+            "film": job.film,
+        }
+        # The strip's own numbers, as the walk's prescans carry them.
+        self._log_prefix = (f"strip {strip.strip} · "
+                            if strip is not None and strip.strip >= 2 else "")
+        frames = self._scanner.scan_roll(
+            should_stop=self._stop.is_set,
+            prescan_resolution=job.prescan_resolution,
+            resolution=job.prescan_resolution,
+            infrared=False,
+            film=job.film,
+            meter=METER_NONE,
+            first_index=first,
+            only=tuple(n - 1 for n in places),
+            max_failures=3,
+            dry_run=True,
+            correct=False,
+            correct_dry_run=False,
+            approved=None,
+            edge_reader=None,
+            keep_raw=True,
+            roll=name,
+            # Every place the walk found a picture at: a look never judges
+            # blank, and a brighter picture must not be skipped as one.
+            take_blank=frozenset(n - 1 for n in places),
+            prescan_exposure=tuple(scales),
+            prescan_depth=DEPTH_16,
+            prescan_metering=record,
+        )
+        ends = DirectScanner.roll_ends(first, 0, None,
+                                       tuple(n - 1 for n in places))
+        stopped = None
+        covered = 0
+        reached: int | None = None
+        self._rolling = True
+        try:
+            for rf in frames:
+                number = rf.index + 1
+                covered, reached = covered + 1, number
+                rn = look_number(strip, number)
+                said = frame_said(rn, strip.strip if strip else None, number)
+
+                def member(rn=rn, number=number) -> dict[str, Any]:
+                    if strip is None:
+                        return roll_membership(name, number, LOOK_KIND, out)
+                    return roll_membership(name, number, LOOK_KIND, out,
+                                           strip=strip.strip, roll_number=rn)
+                # Nothing is looked at after this one: filed plain, as the
+                # last of a walk is.
+                last = ends(rf.index + 1) or self._stop.is_set()
+                if rf.position is not None and plausible(rf.position):
+                    self._emit("transport", done=rf.position)
+                if rf.prescan is not None:
+                    seq = self._deliver(
+                        "look", f"{said} look", rf.prescan,
+                        {"resolution_dpi": job.prescan_resolution,
+                         "read_direction": (rf.prescan_meta or {})
+                         .get("read_direction"),
+                         "look": dict(looked)},
+                        registration=rf.registration, position=rf.position,
+                        number=number,
+                        roll_number=rn if strip is not None else 0,
+                        owed=bool(rf.prescan_meta),
+                    )
+                    copies_only = {"resolution_dpi": job.prescan_resolution}
+                    self._file(
+                        seq, number, rf.prescan,
+                        # The pass's own meta, as the walk's prescan is filed:
+                        # never one made up here.
+                        dict(rf.prescan_meta or copies_only,
+                             roll_membership=member(), look=dict(looked)),
+                        replace(job.notes, frame=roll_frame_label(name, rn)),
+                        tuple(job.tags) + ("gui", "roll", LOOK_KIND, name),
+                        kind="prescan",
+                        out_number=rn,
+                        raw_image=rf.raw_prescan,
+                        capture=rf.prescan_capture,
+                        copies=False,
+                        roll=name,
+                        plain=last,
+                        file_entry=self._unpublished(
+                            rf.prescan_meta, f"{said}'s look"),
+                        called=f"{said} look",
+                    )
+                elif rf.error:
+                    self._emit("log", text=f"{said}: {rf.error}")
+                if self._stop.is_set():
+                    stopped = self._stopped_how(number, at)
+                    self._emit("log", text=stopped)
+                    break
+            else:
+                cut = getattr(self._scanner, "roll_cut_short", None)
+                if self._stop.is_set():
+                    stopped = self._stopped_how(reached, at)
+                elif isinstance(cut, str) and cut:
+                    stopped = cut
+                elif covered < len(places):
+                    stopped = (f"looked at {covered} of the {len(places)} "
+                               "frames asked for: the film ended first")
+        except BaseException as exc:
+            stopped = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            frames.close()
+            self._rolling = False
+            self._log_prefix = ""
+            self._last_prescan = None
+        return stopped
 
     def _roll(self, job: Roll, place: RollPlace | None = None
               ) -> str | None:
@@ -10216,6 +10666,8 @@ def _refusal(job: Job) -> str:
         return "not prescanning"
     if isinstance(job, Roll):
         return f"not starting the {'walk' if job.dry_run else 'roll'}"
+    if isinstance(job, Look):
+        return "not looking again"
     return "not scanning"
 
 
@@ -10399,6 +10851,17 @@ def _describe(job: Job) -> str:
                 f", {job.frames} frames" if job.frames else "")
         n = job.frames if job.frames else "?"
         return f"{what} a roll of {n} frames"
+    if isinstance(job, Look):
+        n = len(job.numbers)
+        places = (max(job.numbers) - min(job.numbers) + 1) if n else 0
+        seconds = roll_seconds(
+            n, places, prescan_dpi=job.prescan_resolution,
+            dpi=job.prescan_resolution, infrared=False, fast_ir=False,
+            film=job.film, meter=METER_NONE, dry_run=True).typical
+        took = (f"~{seconds:.0f} s" if seconds < 90
+                else f"~{seconds / 60:.0f} min")
+        return (f"looking again at {n} frame{'s' if n != 1 else ''} at the "
+                f"sheet's exposure ({took})")
     if isinstance(job, Move):
         if job.frames:
             way = "forward" if job.frames > 0 else "back"
