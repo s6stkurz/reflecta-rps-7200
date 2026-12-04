@@ -24,7 +24,13 @@ do not fix it.
   bytes of a library entry, sampled at the fitted rows and columns, with only
   the shading correction applied on top. Any pixel that did not come from the
   store counts as a failure, however good it looks: a repeated column, a
-  mirrored strip, a wrapped edge, a fill of any kind.
+  mirrored strip, a wrapped edge, a fill of any kind. A pass taken at an
+  exposure other than the device's base (a metered scan, a manual scale) is
+  its stored source scaled by that exposure, and the tour compares it after
+  replaying `demo_fit["exposure"]` -- the factors the stand-in recorded
+  applying, through the same `shading.scale_exposure` -- never with a
+  tolerance. At the base exposure nothing is replayed and the pass is the
+  stored bytes.
 
 ## What to do
 
@@ -147,8 +153,11 @@ do not fix it.
   marks, drawn in on purpose (`paint_edges` in `tools/gui.py`). They are not
   invented picture pixels. Everything under them must still be the stored
   picture.
-- Metering in the demo doesn't change the pictures, so a "clipped -- lower
-  the exposure" caption on a clipped source is expected.
+- The demo's metering moves the pictures: a pass answers the exposure it is
+  asked for (`DemoScanner._exposure_of`), so a metered scan differs from its
+  stored source by design, and the tour judges it against the source exposed
+  alike. A "clipped -- lower the exposure" caption on a source that is
+  clipped at the base exposure is still expected.
 - Screenshots of the whole window aren't available: the shots are the images
   Tk shows, written out by Tk. Layout and window chrome aren't captured.
   Don't claim anything about them.

@@ -12,9 +12,13 @@ import numpy as np
 import pytest
 
 from rps7200.shading import (
+    MASK_USED,
+    ShadingReference,
     apply_shading,
     build_width_to_loc,
     calculate_shading,
+    dark_floor,
+    scale_exposure,
 )
 
 PPL = 64
@@ -263,3 +267,64 @@ def test_an_eight_bit_pass_is_scaled_to_the_references_own_depth():
     # The same scene at both depths should land on the same corrected picture,
     # once 16-bit units are brought down to 8-bit ones.
     assert np.median(np.abs(fixed8.astype(float) - fixed16.astype(float) / 257.0)) < 2.0
+
+
+# --- the exposure model the demo and the headroom study share ----------------
+
+
+def _dark_reference(ppl=12, dark=None):
+    dark = np.arange(ppl, dtype=float) * 10 + 100 if dark is None else dark
+    return ShadingReference(
+        ref={c: np.full(ppl, 40000.0) for c in range(3)},
+        mean={c: 40000.0 for c in range(3)},
+        dark={c: dark for c in range(3)}, dark_mean={c: 150.0 for c in range(3)},
+        pixels_per_line=ppl)
+
+
+def test_exposure_scales_the_signal_about_the_dark_and_clips_at_the_rail():
+    reference = _dark_reference()
+    image = np.full((2, 12, 3), 30000, np.uint16)
+    image[0, 0, :] = 60000
+    out = scale_exposure(image, reference, [2.0, 1.0, 0.5])
+    dark = reference.dark[0]
+    want = (image[..., 0].astype(float) - dark) * 2 + dark
+    assert np.array_equal(out[..., 0], np.clip(want, 0, 65535).astype(np.uint16))
+    assert out[0, 0, 0] == 65535, "past the rail it stops there"
+    assert np.array_equal(out[..., 1], image[..., 1]), "k of 1 is the picture"
+    assert out[1, 5, 2] == int((30000 - dark[5]) * 0.5 + dark[5])
+
+
+def test_a_dark_of_zero_is_a_plain_multiply():
+    """A picture stored corrected has no dark floor: no reference, or a
+    reference with only one point."""
+    image = np.full((2, 4, 3), 1000, np.uint16)
+    assert (scale_exposure(image, None, [3.0] * 3) == 3000).all()
+    one_point = ShadingReference(ref={c: np.ones(4) for c in range(3)},
+                                 mean={c: 1.0 for c in range(3)},
+                                 pixels_per_line=4)
+    assert (scale_exposure(image, one_point, [3.0] * 3) == 3000).all()
+
+
+def test_an_8_bit_pass_keeps_the_dark_at_its_own_depth():
+    """The reference is in 16-bit counts, whatever the pass; subtracting a
+    ~170-count floor from 8-bit samples drives them to nothing."""
+    reference = _dark_reference(4, dark=np.full(4, 2570.0))         # 10 of 255
+    image = np.full((2, 4, 3), 100, np.uint8)
+    out = scale_exposure(image, reference, [2.0] * 3)
+    assert out.dtype == np.uint8
+    assert (out == 190).all(), "(100 - 10) * 2 + 10"
+
+
+def test_a_picture_drawn_from_wider_columns_takes_the_dark_of_each_column():
+    """`columns` is the reference column each column of the picture shows;
+    through a mask, the j-th used element is the reference's column j."""
+    ppl = 12
+    reference = _dark_reference(ppl, dark=np.arange(ppl, dtype=float) * 10)
+    mask = bytes(MASK_USED if i % 2 else 0x70 for i in range(ppl))
+    columns = np.array([0, 0, 2, 3, 5])               # the stored width is 6
+    image = np.full((1, 5, 3), 20000, np.uint16)
+    out = scale_exposure(image, reference, [2.0] * 3, mask, columns=columns)
+    stored_dark = reference.dark[0][build_width_to_loc(mask, 6)]
+    want = (20000 - stored_dark[columns]) * 2 + stored_dark[columns]
+    assert np.array_equal(out[0, :, 0], want.astype(np.uint16))
+    assert np.array_equal(dark_floor(reference, 0, 6, mask), stored_dark)

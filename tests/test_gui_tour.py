@@ -234,6 +234,90 @@ def test_a_pass_from_no_stored_entry_excuses_nothing(tmp_path):
     assert tour.source_flat(passed, (30, 40, 3)) is None
 
 
+# --- a pass taken at another exposure ---------------------------------------
+
+
+def _exposed_demo_pass(tmp_path, monkeypatch, scale):
+    """A real demo pass at ``scale``, filed as the window files one, beside
+    the stored entry it was drawn from, which the tour reads from `SOURCE`."""
+    from rps7200 import library
+    from rps7200.demo import DemoScanner
+    from rps7200.library import FilmNotes
+    from test_demo import calibrated_entry
+
+    root = tmp_path / "stored"
+    calibrated_entry(root)
+    monkeypatch.setattr(DemoScanner, "_calibrated", True, raising=False)
+    s = DemoScanner(root, speed=1e9)
+    s.open()
+    _image, meta = s.scan(resolution=900, infrared=False, keep_raw=True,
+                          exposure_scale=scale)
+    capture = s.capture_record()
+    s.close()
+    out = library.save(s.last_pixels_raw, meta, root=tmp_path / "tour",
+                       film=FilmNotes(), **capture)
+    monkeypatch.setattr(tour, "SOURCE", root)
+    for name in ("_SOURCES", "_CORRECTED", "_CALIBRATIONS", "_EXPOSED"):
+        monkeypatch.setattr(tour, name, {})
+    return out
+
+
+def test_a_pass_at_the_base_exposure_is_judged_against_the_stored_pixels(
+        tmp_path, monkeypatch):
+    out = _exposed_demo_pass(tmp_path, monkeypatch, 1.0)
+    status, detail, _facts = tour.bit_true(out)
+    assert status == "pass", detail
+    assert "exposed" not in detail, "nothing was replayed"
+
+
+def test_a_pass_at_another_exposure_is_judged_after_replaying_the_scaling(
+        tmp_path, monkeypatch):
+    out = _exposed_demo_pass(tmp_path, monkeypatch, [2.0, 1.0, 0.5])
+    status, detail, facts = tour.bit_true(out)
+    assert status == "pass", detail
+    assert "exposed at x2/1/0.5" in detail
+    assert facts["rail_top_pass"] == facts["rail_top_source"], (
+        "the rail the source has once it is exposed alike")
+
+
+def test_a_scaling_the_record_does_not_name_is_a_difference_from_the_source(
+        tmp_path, monkeypatch):
+    """The replay is the record's, not a tolerance: a pass whose pixels moved
+    and whose record says it did not is the stand-in lying."""
+    out = _exposed_demo_pass(tmp_path, monkeypatch, 2.0)
+    record_file = out / "scan.json"
+    record = json.loads(record_file.read_text(encoding="utf-8"))
+    record["extra"]["demo_fit"]["exposure"]["applied"] = False
+    record_file.write_text(json.dumps(record), encoding="utf-8")
+    status, detail, _facts = tour.bit_true(out)
+    assert status == "fail" and "pixels differ" in detail, (status, detail)
+
+
+def test_the_source_a_flat_bar_is_excused_by_is_the_one_exposed_alike(
+        tmp_path, monkeypatch):
+    """Doubled, the stored picture clips in whole columns the unexposed one
+    does not: those flat columns are the source's, and are excused."""
+    out = _exposed_demo_pass(tmp_path, monkeypatch, 4.0)
+    plain = tour._source_of(out)
+    assert plain is not None
+    stored, source_shape, pass_shape = plain
+    assert source_shape == pass_shape
+    plain_top = (stored >= 65535).mean()
+    assert plain_top > 0, "the fixture clips at x4"
+    # What the pass drew, corrected, is what it is excused against.
+    from rps7200 import library
+    assert np.array_equal(np.asarray(library.corrected(out)[0]), stored)
+
+
+def test_exposure_factors_are_replayed_only_where_something_moved():
+    assert tour._exposure_of({}) is None
+    assert tour._exposure_of({"exposure": {"applied": False,
+                                           "factors": [1.0, 1.0, 1.0]}}) is None
+    assert tour._exposure_of({"exposure": {"applied": True,
+                                           "factors": [2, 1.0, 0.5]}}) == [
+        2.0, 1.0, 0.5]
+
+
 # --- waiting for the window -------------------------------------------------
 
 

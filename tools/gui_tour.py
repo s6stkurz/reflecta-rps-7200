@@ -203,6 +203,8 @@ def _find_key(obj: Any, key: str) -> Any:
 
 _SOURCES: dict[str, np.ndarray] = {}
 _CORRECTED: dict[str, np.ndarray] = {}
+_CALIBRATIONS: dict[str, tuple[Any, bytes | None]] = {}
+_EXPOSED: dict[tuple, np.ndarray] = {}
 
 
 def _source_entry(name: str) -> Path | None:
@@ -215,6 +217,49 @@ def _source_entry(name: str) -> Path | None:
         if (Path(lib) / Path(name).name).is_dir():
             return Path(lib) / Path(name).name
     return None
+
+
+def _exposure_of(fit: dict) -> list[float] | None:
+    """The per-channel factors a demo pass was exposed at, from its
+    ``demo_fit["exposure"]``, or None for one that moved no sample -- a pass
+    at the device's base exposure, which is the stored picture itself."""
+    exposure = fit.get("exposure") or {}
+    factors = exposure.get("factors")
+    if not exposure.get("applied") or not factors:
+        return None
+    return [float(f) for f in factors]
+
+
+def _calibration_of(where: Path) -> tuple[Any, bytes | None]:
+    """A stored entry's own reference and CCD mask, as the stand-in reads
+    them (`DemoScanner._decode`): none for a pass taken raw on purpose,
+    which has no dark to keep."""
+    from rps7200.shading import ShadingReference
+
+    if where.name not in _CALIBRATIONS:
+        record = json.loads((where / "scan.json").read_text(encoding="utf-8"))
+        cal = record.get("calibration") or {}
+        reference = mask = None
+        ref_file, mask_file = cal.get("shading"), cal.get("ccd_mask")
+        if not cal.get("skipped"):
+            if ref_file and (where / ref_file).exists():
+                reference = ShadingReference.load(where / ref_file)
+            if mask_file and (where / mask_file).exists():
+                mask = (where / mask_file).read_bytes()
+        _CALIBRATIONS[where.name] = (reference, mask)
+    return _CALIBRATIONS[where.name]
+
+
+def _exposed(sampled: np.ndarray, where: Path, columns: np.ndarray,
+             factors: list[float]) -> np.ndarray:
+    """The stored picture, sampled as the pass drew it, exposed as the pass
+    was: the stand-in's own model, `shading.scale_exposure`, about the
+    stored entry's own dark."""
+    from rps7200.shading import scale_exposure
+
+    reference, mask = _calibration_of(where)
+    return scale_exposure(sampled, reference, factors[: sampled.shape[2]],
+                          mask, columns=columns)
 
 
 def _drawn_at(h: int, w: int, shown: tuple[int, ...]) -> int | None:
@@ -258,7 +303,52 @@ def _source_of(entry: Path) -> tuple[np.ndarray, tuple[int, int],
     if [height, width] != list(stored.shape[:2]):
         return None
     h, w = fit.get("shape") or (height, width)
+    factors = _exposure_of(fit)
+    if factors is not None:
+        # A pass exposed at another scale than the stored picture's is shown
+        # against the stored picture exposed so: sampled as the pass drew it,
+        # scaled, and corrected by the calibration the pass was. That is the
+        # pass's own size, so its source and its shape are one.
+        exposed = _exposed_corrected(where, fit, factors, (int(h), int(w)))
+        if exposed is None:
+            return None
+        return exposed, (int(h), int(w)), (int(h), int(w))
     return stored, (int(height), int(width)), (int(h), int(w))
+
+
+def _exposed_corrected(where: Path, fit: dict, factors: list[float],
+                       shape: tuple[int, int]) -> np.ndarray | None:
+    """The stored entry as `_source_of` shows it, for a pass exposed at
+    ``factors``: corrected, at the pass's own shape."""
+    from rps7200 import library
+    from rps7200.demo import DemoScanner
+    from rps7200.shading import apply_shading
+
+    key = (where.name, tuple(round(f, 9) for f in factors), shape,
+           fit.get("reference"))
+    if key in _EXPOSED:
+        return _EXPOSED[key]
+    if where.name not in _SOURCES:
+        _SOURCES[where.name] = np.asarray(library.load(where)[0])
+    raw = _SOURCES[where.name]
+    if raw.ndim == 2:
+        raw = raw[..., None]
+    height, width = raw.shape[:2]
+    h, w = shape
+    rows = (np.arange(h) * height) // h
+    columns = (np.arange(w) * width) // w
+    sampled = raw[rows[:, None], columns[None, :], :]
+    scaled = _exposed(sampled, where, columns, factors)
+    reference, mask = _calibration_of(where)
+    if reference is None:
+        out = scaled
+    elif fit.get("reference") == "source":
+        out = apply_shading(scaled, reference, mask)[0]
+    else:
+        resampled = DemoScanner._pass_reference(reference, mask, width, columns)
+        out = apply_shading(scaled, resampled, None)[0]
+    _EXPOSED[key] = out
+    return out
 
 
 def _flat(a: np.ndarray, top: float) -> np.ndarray:
@@ -384,6 +474,13 @@ def bit_true(entry: Path) -> tuple[str, str, dict]:
     rows = (np.arange(h) * height) // h
     columns = (np.arange(w) * width) // w
     expected = stored[rows[:, None], columns[None, :], :]
+    factors = _exposure_of(fit)
+    if factors is not None:
+        # Taken at a scale other than the device's base, a pass differs from
+        # its stored source by design: replay what the stand-in recorded
+        # doing (`demo_fit["exposure"]`) with the same helper, and the
+        # difference that is left is the window's.
+        expected = _exposed(expected, where, columns, factors)
     depth = 8 if passed.dtype == np.uint8 else 16
     expected = _at_depth(expected, depth)
     planes = min(3, expected.shape[2], passed.shape[2])
@@ -400,7 +497,9 @@ def bit_true(entry: Path) -> tuple[str, str, dict]:
                             (want >= top).mean(axis=(0, 1))],
     }
     if np.array_equal(got, want):
-        return "pass", f"identical to {where.name}, sampled as fitted", facts
+        return "pass", (f"identical to {where.name}, sampled as fitted"
+                        + ("" if factors is None else
+                           f" and exposed at x{'/'.join(f'{f:.3g}' for f in factors)}")), facts
     differ = np.argwhere(np.any(got != want, axis=2))
     columns_off = sorted(set(int(c) for c in differ[:, 1]))
     return "fail", (f"{len(differ)} pixels differ from {where.name} in "

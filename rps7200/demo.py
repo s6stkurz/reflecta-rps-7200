@@ -64,7 +64,14 @@ from typing import Any
 import numpy as np
 
 from . import hostload, library, storage, tiff
-from .direct import SHADING_SKIPPED_EXPLICIT, DirectScanner, supports_infrared
+from .direct import (
+    BLUE_EXPOSURE_FLOOR,
+    SHADING_SKIPPED_EXPLICIT,
+    DirectScanner,
+    blue_gain_response,
+    blue_rgbi_headroom,
+    supports_infrared,
+)
 from .direction import encode_index
 from .export import to_8bit
 from .framing import FULL_FRAME, device_shape, dpi_of_width
@@ -87,7 +94,12 @@ from .session import (
     _replace,
     estimate_seconds,
 )
-from .shading import ShadingReference, apply_shading, build_width_to_loc
+from .shading import (
+    ShadingReference,
+    apply_shading,
+    build_width_to_loc,
+    scale_exposure,
+)
 from .usb_transport import UsbError
 
 
@@ -721,7 +733,9 @@ class DemoScanner:
     def set_gain_offset(self, settings: Settings, infrared: bool = False) -> None:
         """Accepted and forgotten, as the device forgets it across a sequence.
 
-        A pass here is a stored picture, which no exposure moves.
+        What a pass was asked for reaches `_take` through `scan`'s own
+        arguments, which is how the driver hands it over as well
+        (`_exposure_of`).
         """
 
     def auto_exposure(self, *args: Any, film: str = "negative",
@@ -732,9 +746,10 @@ class DemoScanner:
         scan or roll costs what metering costs and files what metering
         measured. They are sent as `scan` calls with no film -- which on the
         device changes nothing, and here would change the picture -- so they
-        are held to the film being metered. The stored pictures carry the
-        exposure they were taken at: the scales this arrives at change the
-        record, not the pixels.
+        are held to the film being metered. A stored picture is the film as
+        the device sees it at its base exposure, and a probe asking for a
+        scale sees it scaled (`_exposure_of`), so the levels it measures
+        follow the scale and metering converges as it does on the device.
         """
         held, self._metering = self._metering, film
         try:
@@ -904,25 +919,32 @@ class DemoScanner:
             estimate_seconds(resolution, infrared, fast),
             lines=self._lines_read(source, resolution, channels=planes),
         )
+        # As the driver's `scan` has it: the record handed in, or the one this
+        # pass's own metering just left.
+        record = (metering if metering is not None
+                  else (self.last_metering if auto_exposure else None))
+        settings = self.pass_settings(self.get_gain_offset(), exposure_scale,
+                                      record)
         image, meta = self._take(
             "scan", film, resolution, channels=planes,
             depth=bits, shading=shading, keep_raw=keep_raw,
             passes=ONE_PASS_RGBI if infrared else ONE_PASS_COLOR,
-            source=source)
+            source=source,
+            exposure=self._exposure_of(exposure_scale, settings, record,
+                                       film, planes, source))
         meta.update(self._settings_meta(
                         exposure_scale,
                         metered=auto_exposure or metering is not None,
-                        fast=fast),
+                        fast=fast, settings=settings),
                     resolution_dpi=resolution, film=film, depth=bits,
                     frame=list(frame), started_utc=started_utc,
                     duration_s=round(time.monotonic() - started, 1),
                     host_load=hostload.during(load_since))
         self._moves_into(meta)
         # Only for a scan that did its own metering, as on the real one --
-        # and marked: the stored pictures ignore the exposure asked for, so
-        # every round measures the same levels, and a channel clipped in the
-        # stored picture is backed off round after round to about 1/64. Filed
-        # unmarked, that read as the metering's own behaviour.
+        # and marked: these are metered on a stored picture that answers the
+        # scale by a model (`_exposure_of`), not on film, so what it converged
+        # on is the stand-in's. Filed unmarked, that read as the device's.
         if auto_exposure and self.last_metering is not None:
             meta["metering"] = dict(self.last_metering, simulated=True)
         elif metering is not None:
@@ -1013,6 +1035,11 @@ class DemoScanner:
     #: `auto_exposure` above are these, with only the film chosen around them.
     _drivers_roll = DirectScanner.scan_roll
     _drivers_metering = DirectScanner.auto_exposure
+    #: What a pass writes to GAIN/OFFSET, as the driver decides it: the
+    #: reference with its exposure scaled and blue's gain lowered where the
+    #: metering record says. `_exposure_of` reads the stored picture's
+    #: exposure off it.
+    pass_settings = DirectScanner.pass_settings
     #: Same argument as the lines above, for the same reason: the demo runs the
     #: real ensemble and the real aiming loop, so a change that breaks either
     #: shows up with no scanner on the bus.
@@ -1109,10 +1136,13 @@ class DemoScanner:
         self.last_raw = None
         self.last_raw_layout = None
 
-    def _settings_meta(self, exposure_scale: Any, metered: bool, fast: bool
-                       ) -> dict[str, Any]:
-        """The exposure part of a pass's meta, as the real one records it."""
-        settings = self.get_gain_offset().scaled(exposure_scale)
+    def _settings_meta(self, exposure_scale: Any, metered: bool, fast: bool,
+                       settings: Settings | None = None) -> dict[str, Any]:
+        """The exposure part of a pass's meta, as the real one records it:
+        what was sent (``settings``, from `pass_settings`, where the caller
+        has it already)."""
+        if settings is None:
+            settings = self.get_gain_offset().scaled(exposure_scale)
         return {
             "exposure": settings.exposure,
             "gain": settings.gain,
@@ -1124,9 +1154,75 @@ class DemoScanner:
             "fast_infrared": bool(fast),
         }
 
+    def _exposure_of(self, exposure_scale: Any, settings: Settings,
+                     metering: dict[str, Any] | None, film: str,
+                     channels: int, source: dict[str, Any],
+                     ) -> dict[str, Any]:
+        """What a pass at this exposure does to the stored picture: a factor
+        per channel, and the record of how it was arrived at.
+
+        A stored picture is the film as the device sees it at its base
+        exposure (`DEVICE_SETTINGS`, the driver's `BASE_EXPOSURE`), so a pass
+        takes it by the exposure it sends over that base. Never the stored
+        pass's own exposure: demo prescans are drawn from metered scans, and
+        counting that would darken every demo walk three- to tenfold. At
+        scale 1.0 every factor is exactly 1 and the picture is the stored one.
+
+        All of it taken from the driver, none retyped. What is sent is
+        `pass_settings`' (`Settings.scaled`, with blue's gain lowered where the
+        metering record says); blue under the shortest exposure the scanner
+        gives it is raised to it, `BLUE_EXPOSURE_FLOOR`, as the scanner does
+        without a word; blue's gain is `blue_gain_response` over the device's
+        own.
+
+        **Blue in RGB and in RGBI** is the one place a pass is not simply its
+        source times a scale. The device returns blue `blue_rgbi_headroom`
+        times brighter in an RGBI pass than in an RGB one at the same
+        exposure, and metering is built on that: it probes in RGB and aims
+        blue that much below its target. So in the metering's own flow -- a
+        probe, or a pass carrying a metering record -- blue is taken as an
+        RGB read, a stored RGBI picture's divided by the headroom, and an RGBI
+        pass multiplies it back; metered, a stored RGBI picture lands where
+        metering aimed it. A pass nobody metered is the stored picture times
+        its scale and no more: that is what keeps every demo pass at the
+        default exposure bit for bit what it was.
+        """
+        base = self.get_gain_offset()
+        sent = list(settings.exposure)
+        effective = list(sent)
+        if len(effective) > 2 and effective[2] < BLUE_EXPOSURE_FLOOR:
+            effective[2] = BLUE_EXPOSURE_FLOOR
+        factors = [(e / b if b else 1.0) for e, b in zip(effective, base.exposure)]
+        gain_factor = 1.0
+        if len(settings.gain) > 2 and len(base.gain) > 2:
+            gain_factor = (blue_gain_response(settings.gain[2])
+                           / blue_gain_response(base.gain[2]))
+            factors[2] *= gain_factor
+        planes = np.shape(source["pixels"])[2] if np.ndim(source["pixels"]) > 2 else 1
+        metered = metering is not None or self._metering is not None
+        headroom = float((metering or {}).get("blue_headroom")
+                         or blue_rgbi_headroom(film))
+        rgbi_factor = 1.0
+        if metered and source.get("entry") is not None:
+            rgbi_factor = ((headroom if channels > 3 else 1.0)
+                           / (headroom if planes > 3 else 1.0))
+            factors[2] *= rgbi_factor
+        factors = factors[:channels]
+        return {
+            "asked": (exposure_scale if isinstance(exposure_scale, (int, float))
+                      else [float(v) for v in exposure_scale]),
+            "sent": sent[:channels],
+            "factors": [float(f) for f in factors],
+            "blue_gain": int(settings.gain[2]) if gain_factor != 1.0 else None,
+            "blue_gain_factor": float(gain_factor),
+            "blue_rgbi_headroom": headroom if rgbi_factor != 1.0 else None,
+            "blue_rgbi_factor": float(rgbi_factor),
+        }
+
     def _take(self, kind: str, film: str, resolution: int, channels: int,
               depth: int, shading: bool, keep_raw: bool, passes: int,
               source: dict[str, Any] | None = None,
+              exposure: dict[str, Any] | None = None,
               ) -> tuple[np.ndarray, dict[str, Any]]:
         """One pass, handed over the way `DirectScanner.scan` hands one over.
 
@@ -1148,13 +1244,16 @@ class DemoScanner:
         as raw pixels that were not.
 
         ``source`` is the stored picture `_stored` chose, where the caller
-        has it already: it chose it to count the pass's lines.
+        has it already: it chose it to count the pass's lines. ``exposure``
+        is what the pass was exposed at (`_exposure_of`), None for one at the
+        device's base -- a framing pass, until it takes a scale of its own.
 
         Returns the picture and the part of the meta the pass decides.
         """
         if source is None:
             source = self._stored(kind, film, channels)
-        raw, reference, mask = self._fit(source, resolution, channels, depth)
+        raw, reference, mask = self._fit(source, resolution, channels, depth,
+                                         exposure)
         finished = bool(source.get("corrected"))
         raw, read = self._read_as_carriage(raw, passes,
                                            keep_raw and not finished)
@@ -1217,8 +1316,8 @@ class DemoScanner:
         }
 
     def _fit(self, source: dict[str, Any], resolution: int, channels: int,
-             depth: int) -> tuple[np.ndarray, ShadingReference | None,
-                                  bytes | None]:
+             depth: int, exposure: dict[str, Any] | None = None,
+             ) -> tuple[np.ndarray, ShadingReference | None, bytes | None]:
         """The stored picture as this pass reads it, and the calibration for it.
 
         Sized to what the device produces at this resolution: a pass
@@ -1241,6 +1340,15 @@ class DemoScanner:
         operations, because the column map is also what says which stored
         column each column of the pass now shows -- and so which calibration
         column corrects it.
+
+        Exposed last of all but depth (``exposure``, `_exposure_of`): each
+        channel is ``(raw - dark) * k + dark`` about the source's own dark
+        (`shading.scale_exposure`), clipped at the stored rail, before the
+        picture is brought to this pass's depth -- so a pass at 8 bits is the
+        16-bit one reduced, not scaled in 8. A picture stored corrected has
+        no dark to keep, and one that is no stored film -- the blank place,
+        the test card -- is left as it is. A pass at a factor of exactly 1
+        is the stored picture, bit for bit.
         """
         pixels = np.asarray(source["pixels"])
         if pixels.ndim == 2:
@@ -1280,6 +1388,24 @@ class DemoScanner:
             raw = pixels[..., :kept]
         else:
             raw = pixels[rows[:, None], columns[None, :], :kept]
+        # What was done to it, recorded as `demo_fit["exposure"]` so a pass
+        # can be replayed from its source (`applied` says whether it moved a
+        # sample): the factors per channel as they were applied.
+        exposed = dict(exposure) if exposure else {
+            "asked": 1.0, "sent": None, "factors": [1.0] * channels,
+            "blue_gain": None, "blue_gain_factor": 1.0,
+            "blue_rgbi_headroom": None, "blue_rgbi_factor": 1.0}
+        factors = exposed["factors"][:kept]
+        film_shown = source.get("entry") is not None
+        moves = (film_shown and np.issubdtype(raw.dtype, np.integer)
+                 and any(f != 1.0 for f in factors))
+        if moves:
+            raw = scale_exposure(raw, source.get("reference"), factors,
+                                 source.get("ccd_mask"), columns=columns)
+        exposed["applied"] = bool(moves)
+        if not film_shown:
+            exposed["not_applied"] = "no stored film: " + str(source["file"])
+        self._fitted["exposure"] = exposed
         raw = _at_depth(raw, depth)
         if kept < channels:
             # A stored picture with no infrared record, asked for RGBI. The
