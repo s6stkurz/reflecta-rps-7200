@@ -540,6 +540,13 @@ reader the device's 860 never gets past. A resolution none of them sizes is
 refused by the stand-in where the driver sends MODE SELECT, through the
 failed-job path. The 7200 dpi row is documented, not measured.
 
+A stored picture is the film at the device's **base exposure**, and a pass
+takes it by the exposure it is asked for over that base -- about the source's
+own dark, clipped at the rail, with blue's floor, gain and the RGBI headroom
+from `DirectScanner` -- recorded as `demo_fit["exposure"]`. At the default
+exposure, unmetered, a pass is still the stored bytes; a metered one is not,
+and the tour replays `demo_fit["exposure"]` before it calls a pass bit-true.
+
 `make run-demo` and `make run-sheet` are the exercises. Anything they cannot
 reach is untested with no device on the bus.
 
@@ -1006,7 +1013,8 @@ It needs a power cycle afterwards, so avoid these:
   host-side work, which is re-runnable from raw bytes. It is 17 as of
   2026-12-04: a roll can be scanned at one exposure chosen on the contact
   sheet (meter `fixed`), which sends no metering probes and writes the
-  exposure and blue's gain as decided; the others send what they did. 16
+  exposure and blue's gain as decided -- and the sheet's look prescan, a
+  16-bit pass at that exposure -- while the others send what they did. 16
   (2026-10-13): a roll's aim budget is net and signed and counts on from its
   walk's aims, a sub-frame move goes one frame at most, an aiming walk does
   not move on a doubted reading, `scan_roll --approved` holds unreviewed
@@ -1093,6 +1101,58 @@ It needs a power cycle afterwards, so avoid these:
   settings the latest run writes. That bookkeeping never costs a reading:
   what it cannot keep it says in `record_error`.
   A change here that alters which SLIDEs follow moves `PROTOCOL_REVISION`.
+
+### A roll scanned at one exposure: the contact sheet
+
+Meter `fixed` (`protocol.METER_FIXED`) scans **every frame at one exposure
+chosen on the contact sheet**: no metering probe, each frame takes
+`Roll.exposure_scale` (R, G, B scales of the base exposure) with blue's lowered
+gain written as decided. It is **kept out of `METER_MODES`** -- the window's
+meter box and `scan_roll --meter` still offer `each|once|none` -- and is in
+`ROLL_METER_MODES`, what a `Roll` accepts; `fixed` without scales, or scales
+with another mode, is refused in words before the film moves. Ceilings, lock,
+blue's floor and gain and the RGBI headroom are the `DirectScanner.metering_*`
+helpers `auto_exposure` and `rps7200/contact.py` both call. The record each
+frame is filed with has no `rounds` or `levels` and is not "metered" to
+`library.signature` (`exposure_was_metered`): two rolls at different exposures
+are not one scan.
+
+The sheet's switch, **"meter all frames the same"**, shows every frame as the
+print that exposure makes, through **one log mapping for the whole roll,
+frozen at the default exposure**, so a slider shifts every frame alike and the
+casts and density differences stay (`preview.render`'s per-frame stretch takes
+them off). Four sliders (overall +/-3 stops, channels +/-1.5, in twelfths)
+**read like a print editor, so on a negative or black and white the scan moves
+the other way** (`contact.print_sign`). A rule -- `median`, `mean`, `none clip`
+-- sets the default from **every non-blank walked frame, ticked or not**. A
+frame is **over** where more than 0.5% of its metering slice would sit at the
+rail in any channel, **thin** where a channel's 99.5th percentile would fall
+below 0.40 *while it could give more*; a channel held at the timer's top or
+black and white's cap is said in the caption only. Marked frames get a red
+wash, the pixels that would clip go solid red, the caption says why.
+`approved.json` carries an `exposure` block (`session.APPROVED_EXPOSURE_KEYS`,
+`session.read_approved_exposure`; a reopened sheet starts from it).
+`tools/scan_roll.py --meter fixed --exposure-scale R,G,B` scans at one;
+`--approved` replays the block unless `--meter` says otherwise, and refuses
+another film or infrared than it was decided for.
+
+**"Prescan again at this exposure"** is a job of its own, `session.Look`, not a
+flag on `Roll`: whole-frame moves only (no sub-frame SLIDE, hold or edge
+reading), each ticked frame's prescan taken at the roll's exposure in 16-bit
+RGB (`contact.look_scales`; with infrared, the RGB equivalent of the scan's
+blue). It writes **nothing in the strip folder** (`folder_in_use` would call it
+in use) and files each prescan raw in the library, `roll_membership` kind
+`session.LOOK_KIND` ("look prescan"), found by `session.look_prescans`. The
+default exposure keeps coming from the first walk's 8-bit prescans.
+
+**Unmeasured.** The prediction was measured on the 2026-09-20 ladder
+(`tools/contact_ladder.py`; 4 of its 15 frames carry ladders): median level
+error about 1%, 95th percentile about 7%, from a 16-bit or an 8-bit rung; blue
+2.4% at the median from an 8-bit prescan at the base exposure, 0.5% from a
+16-bit rung. **No rung clips**, so the clipped fraction behind the red marks is
+not measured. The RGBI blue headroom is the film's constant, not a frame's.
+**Neither the look walk nor a fixed roll has run on the scanner**; the first of
+each is an "ask Stefan first" run.
 
 ## Never commit
 

@@ -17,7 +17,9 @@ second copy of that setup to drift from it. The tour then presses what an
 operator presses, in order: calibration, prescan, scan, the views and the zoom,
 turn and mirror, Save As and Save all, a JPEG delivery, delete, the transport,
 presets and settings, a walk that aims each frame, the contact sheet and its
-frame-position window, a commission from the sheet, a roll stopped part way,
+frame-position window, the sheet's one exposure ("meter all frames the same":
+the switch, each rule, each slider to each end, a look walk), a commission
+from the sheet, a roll stopped part way,
 the rolls browser, and a force abort. A second window then opens the walk it
 made in `--look-only`, where the stand-in has no film to give.
 
@@ -33,6 +35,12 @@ Every frame the window shows is judged, not only kept:
   loads when zoomed in are the same pass.
 - **the rail**: how much sits at 0 or full scale, beside how much sat there in
   the stored source, so a clipped source is told from a clipping change.
+- **the sheet's red marks** (switch on): a thumbnail is the print `contact`
+  makes at the roll's one exposure, with a wash over a frame the exposure
+  spoils and solid red where it would clip, on purpose. It is judged against
+  `contact` replayed from what the sheet was given (`replay_common`), and the
+  marks are read off the verdict: red the verdict does not call clipped, a
+  wash on an unmarked frame, or a mark with no reason under it is a failure.
 
 It writes only under ``demo/tour/<UTC time>/``, which is ignored: its library,
 rolls, calibration, settings and deliveries, the pictures it captured from the
@@ -58,6 +66,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -509,6 +518,243 @@ def bit_true(entry: Path) -> tuple[str, str, dict]:
 
 def _has_raw(entry: Path) -> bool:
     return any(p.name.startswith("raw.bin") for p in entry.iterdir())
+
+
+# --- the contact sheet's one exposure: what a thumbnail is judged by ----------
+#
+# With "meter all frames the same" on, a thumbnail is not the per-frame stretch
+# the checks above know: it is the print at the roll's one exposure, through one
+# mapping for the whole roll, with red marks on purpose -- a wash over a frame
+# the exposure spoils and solid red where it would clip. So it cannot be judged
+# as "no clipping the source did not have". It is judged against `contact`'s own
+# arithmetic replayed from what the sheet was given (the walk's prescans, its
+# looks, the rule, the sliders, the film and infrared the sheet is set to), and
+# the marks are read off the verdict: a pixel painted red because the verdict
+# says it would clip is the point; one the verdict does not call clipped is a
+# defect, as is a wash on a frame it does not mark.
+
+#: How far a thumbnail's pixels may be from where a slider's move says they
+#: should be, in levels of 255. Each of two renders rounds once -- and a
+#: washed frame, read back as if it were not, a third time.
+SHIFT_TOLERANCE = 2.0
+#: Pixels needed to call a measured shift a measurement.
+SHIFT_LEAST = 200
+
+
+def replay_common(cells: list, common: Any, film: str, infrared: bool) -> Any:
+    """What `rps7200.contact` makes of a sheet's frames: the exposure, and each
+    frame's verdict, plain print and marked print.
+
+    ``cells`` are one per frame the sheet shows, with ``number``, ``blank``,
+    ``walked`` (the walk's 8-bit prescan), ``pixels`` (the walk's picture at
+    the cell's size, as the sheet samples it), ``look`` (None, or ``(image,
+    taken scales, pixels at the cell's size)`` for a place taken again) and
+    ``paint`` (the detector's edges, drawn as the sheet draws them). The
+    default and the display cuts are the walk's alone, as the sheet decides
+    them, whatever has been looked at; a frame is judged on its look where it
+    has one.
+
+    Returns a namespace: ``exposure``, ``default``, ``cuts``, ``invert`` and
+    ``cells`` -- by number: ``verdict`` (None for a blank place), ``plain``
+    and ``marked`` (uint8, edges painted), ``rail`` (the pixels predicted at
+    the rail), ``edge_mask``, ``clipped_columns`` (the columns the exposure
+    or the roll's mapping clips in every row, flat on screen by design) and
+    ``blank``.
+    """
+    from rps7200 import contact
+
+    unit = (1.0, 1.0, 1.0)
+    walked = [c for c in cells if not c.blank]
+    if not walked:
+        raise ValueError("no walked frame holds a picture to decide from")
+    stats = [contact.frame_stats(c.walked, unit) for c in walked]
+    default = contact.default_scales(stats, film, infrared, common.rule)
+    at_default = contact.scan_scales(
+        default, contact.Common(rule=common.rule), film, infrared)
+    cuts = contact.display_cuts(stats, at_default)
+    exposure = contact.scan_scales(default, common, film, infrared)
+    invert = contact.print_sign(film) < 0
+    response = np.asarray(exposure.response, dtype=np.float32)
+    out: dict[int, Any] = {}
+    for c in cells:
+        image, taken, pixels = ((c.walked, unit, c.pixels) if c.look is None
+                                else c.look)
+        verdict = (None if c.blank else
+                   contact.judge(contact.frame_stats(image, taken), exposure))
+        base = contact.to_base(pixels, taken)
+        plain = c.paint(contact.render(base, exposure, cuts, invert, None))
+        marked = c.paint(contact.render(base, exposure, cuts, invert, verdict))
+        predicted = np.asarray(base, dtype=np.float32)[..., :3] * response
+        at_rail = predicted >= contact.RAIL
+        # A column the roll's one mapping clips in every row of every channel
+        # -- the unexposed base beside a frame, past the cuts -- is flat on
+        # screen though the picture there is not: the roll's, not an invented
+        # fill. The rail is the exposure's, the cuts the display's.
+        logs = np.log2(np.clip(predicted, contact.LOG_FLOOR, 1.0))
+        lo, hi = cuts[:, 0].astype(np.float32), cuts[:, 1].astype(np.float32)
+        flat = ((logs <= lo).all(axis=0) | (logs >= hi).all(axis=0)).all(axis=1)
+        out[c.number] = SimpleNamespace(
+            number=c.number, blank=c.blank, verdict=verdict, plain=plain,
+            marked=marked, rail=at_rail.any(axis=2),
+            clipped_columns=flat | at_rail.all(axis=(0, 2)),
+            edge_mask=(c.paint(np.zeros_like(plain)) != 0).any(axis=2))
+    return SimpleNamespace(exposure=exposure, default=default, cuts=cuts,
+                           invert=invert, cells=out)
+
+
+def judge_common_cell(shot: Any, cell: Any, caption: str) -> list[str]:
+    """What is wrong with one thumbnail drawn with the switch on, as words;
+    nothing where it is right.
+
+    ``cell`` is `replay_common`'s for the frame. The rules, each reading the
+    verdict and never the pixels alone:
+
+    * a frame is the print contact makes of its own source, edges and marks
+      included;
+    * red on purpose is the verdict's: solid red exactly where the frame is
+      *over* and a pixel would reach the rail, and nowhere on a frame that is
+      not -- a red pixel the verdict does not call clipped is a defect, and so
+      is a clipped one left unpainted;
+    * a frame the verdict does not mark has no wash and no reason under it,
+      and one it marks has a reason, and says it;
+    * no band and no flat bar at an edge in the picture under the marks,
+      the columns the exposure or the roll's mapping clips in every row
+      excepted (`replay_common`'s ``clipped_columns``): those are made flat
+      by design, and a column that is flat for any other reason is not.
+    """
+    from rps7200 import contact
+
+    problems: list[str] = []
+    shot = np.asarray(shot)[..., :3]
+    if shot.shape != cell.marked.shape:
+        return [f"shape {shot.shape}, the replay's is {cell.marked.shape}"]
+    verdict = cell.verdict
+    marked = verdict is not None and verdict.marked
+    mark = np.asarray(contact.MARK_RGB, dtype=np.uint8)
+    red = (shot == mark).all(axis=2) & ~cell.edge_mask
+    natural = (cell.plain == mark).all(axis=2)
+    painted = (cell.rail & ~cell.edge_mask
+               if verdict is not None and verdict.over
+               else np.zeros_like(cell.rail))
+    stray = red & ~painted & ~natural
+    if stray.any():
+        problems.append(f"{int(stray.sum())} pixels are painted red that the "
+                        "verdict does not call clipped")
+    left = painted & ~red
+    if left.any():
+        problems.append(f"{int(left.sum())} pixels the verdict says would "
+                        "clip are not painted red")
+    if not marked:
+        if not np.array_equal(shot, cell.plain):
+            problems.append(
+                f"{int((shot != cell.plain).any(axis=2).sum())} pixels differ "
+                "from the plain print of a frame the verdict does not mark "
+                "(a wash or marks where there is nothing to mark)")
+        said = [r for r in (verdict.reasons if verdict is not None else ())
+                if r in caption]
+        for word in ("clips:", "thin:"):
+            if word in caption:
+                said.append(word)
+        if said:
+            problems.append("its caption gives reasons though the verdict "
+                            f"marks nothing: {said}")
+    else:
+        if not verdict.reasons:
+            problems.append("marked with no reason")
+        gone = [r for r in verdict.reasons if r not in caption]
+        if gone:
+            problems.append(f"its caption does not say: {gone}")
+        if not np.array_equal(shot, cell.marked):
+            problems.append(
+                f"{int((shot != cell.marked).any(axis=2).sum())} pixels "
+                "differ from the wash and marks contact.render makes for "
+                "this verdict")
+    if not cell.blank:
+        judged = cell.plain
+        if cell.clipped_columns.any():
+            # Blind exactly where the roll flattens the picture: those
+            # columns are given noise, so no run of them reads as a band.
+            judged = cell.plain.copy()
+            judged[:, cell.clipped_columns] = np.random.default_rng(0).integers(
+                0, 256, judged[:, cell.clipped_columns].shape, dtype=np.uint8)
+        under, _ = frame_problems(judged, rail=False, band=SHOT_BAND_COLUMNS)
+        problems += [f"the picture under the marks: {p}" for p in under]
+    return problems
+
+
+def interior_shift(before: Any, after: Any, expected: Any, skip: Any = None,
+                   ) -> tuple[list[float | None], int]:
+    """Per channel, the median of ``after - before`` over the pixels that are
+    neither near an end of the scale in either picture nor in ``skip`` -- a
+    pixel a move of ``expected`` levels cannot have clipped or crossed.
+    Second, how many pixels that was for the thinnest channel.
+
+    A slider moves every frame by the same amount in the print's log space,
+    so on a picture shown through one frozen mapping the pixels move by the
+    same number of levels, whatever is in the picture; this is that number,
+    read off the screen.
+    """
+    a = np.asarray(before)[..., :3].astype(np.int16)
+    b = np.asarray(after)[..., :3].astype(np.int16)
+    medians: list[float | None] = []
+    fewest = None
+    for c in range(3):
+        margin = abs(float(expected[c])) + 4.0
+        keep = ((a[..., c] >= margin) & (a[..., c] <= 255 - margin)
+                & (b[..., c] >= margin) & (b[..., c] <= 255 - margin))
+        if skip is not None:
+            keep &= ~np.asarray(skip, bool)
+        n = int(keep.sum())
+        fewest = n if fewest is None else min(fewest, n)
+        medians.append(float(np.median((b[..., c] - a[..., c])[keep]))
+                       if n else None)
+    return medians, int(fewest or 0)
+
+
+def expected_shift(before: Any, after: Any) -> np.ndarray:
+    """Levels each channel's pixels should move between two replays that
+    differ in their sliders only: the change of the response in stops over the
+    roll's frozen span, inverted for a negative."""
+    stops = np.log2(np.asarray(after.exposure.response, dtype=np.float64)
+                    / np.asarray(before.exposure.response, dtype=np.float64))
+    span = (np.asarray(after.cuts)[:, 1] - np.asarray(after.cuts)[:, 0])
+    return (-1.0 if after.invert else 1.0) * 255.0 * stops / span
+
+
+def measure_shifts(before: Any, after: Any, was: dict, now: dict
+                   ) -> tuple[np.ndarray, list, list[int]]:
+    """How far every frame's thumbnail moved between two replays that differ
+    in their sliders only, read off the pictures: ``(expected, rows, left
+    out)`` with ``rows`` of ``(number, per channel levels moved)``.
+
+    ``was`` and ``now`` are the thumbnails as drawn, by number. A frame the
+    exposure marks in both is washed by the same fraction either way, so its
+    pixels move that much less (read here as if they had not) and the red it
+    clips is left out; a frame marked in one only, or too small a part of it
+    to measure, is left out.
+    """
+    from rps7200 import contact
+
+    want = expected_shift(before, after)
+    rows, left_out = [], []
+    for n in sorted(was):
+        a, b = before.cells[n], after.cells[n]
+        if a.blank:
+            continue
+        washed = [c.verdict is not None and c.verdict.marked for c in (a, b)]
+        if washed[0] != washed[1]:
+            left_out.append(n)
+            continue
+        keep = 1.0 - contact.TINT_ALPHA if washed[0] else 1.0
+        skip = a.edge_mask | b.edge_mask
+        if washed[0]:
+            skip = skip | a.rail | b.rail
+        moved, count = interior_shift(was[n], now[n], want * keep, skip=skip)
+        if count < SHIFT_LEAST or any(m is None for m in moved):
+            left_out.append(n)
+            continue
+        rows.append((n, [float(m) / keep for m in moved]))
+    return want, rows, left_out
 
 
 # --- the window, driven ----------------------------------------------------
@@ -1006,6 +1252,7 @@ class Tour:
         s("presets and settings", self._settings)
         s("a walk that aims each frame", self._walk)
         s("the contact sheet", self._sheet)
+        s("the common exposure", self._common_exposure)
         s("scanning from the sheet", self._scan_chosen)
         s("a roll stopped part way", self._stopped_roll)
         s("the rolls browser", self._browser)
@@ -1415,6 +1662,484 @@ class Tour:
         self.check(name, "Reset positions asks first",
                    [d["title"] for d in self.dialogs_since(n)]
                    == ["Reset positions"])
+
+    # -- the contact sheet's one exposure ----------------------------------
+
+    def shoot_cells(self, name: str, sheet) -> dict[int, str]:
+        """Every thumbnail the sheet shows, by frame number: the picture each
+        cell was last drawn with, as Tk holds it."""
+        out: dict[int, str] = {}
+        for r in sheet.frames:
+            photo = sheet._photos.get(r.number)
+            if photo is None:
+                continue
+            path = self.shots / f"{self.phase}-{name}-frame{r.number:02d}.png"
+            self.root.call(str(photo), "write", str(path), "-format", "png")
+            out[r.number] = path.name
+        return out
+
+    def common_cells(self, sheet) -> list:
+        """The sheet's frames as `replay_common` takes them, from what the
+        sheet holds: the prescans it was given, its looks, its detector's
+        edges -- and the cell's own sampling (`_cell_pixels`), which the
+        switch off draws from too."""
+        import tools.gui as gui
+
+        cells = []
+        for r in sheet.frames:
+            look = sheet.looks.get(r.number)
+
+            def paint(arr, r=r):
+                return gui.paint_edges(arr, sheet.edges.get(r.number),
+                                       r.rotation, r.flipped)
+            cells.append(SimpleNamespace(
+                number=r.number, blank=gui.is_blank(r),
+                walked=np.asarray(r.image), pixels=sheet._cell_pixels(r),
+                look=None if look is None else (
+                    look.image, look.taken, sheet._cell_pixels(r, look.image)),
+                paint=paint))
+        return cells
+
+    def replay_of(self, sheet) -> Any:
+        """`replay_common` for the sheet as it stands: its frames, the rule
+        and sliders it holds, and the film and infrared it is set to."""
+        return replay_common(self.common_cells(sheet), sheet.common,
+                             str(sheet.v_options["film"].get()),
+                             bool(sheet.v_options["ir"].get()))
+
+    def judge_common(self, step: str, what: str, sheet, names: dict) -> Any:
+        """Thumbnails drawn with the switch on, judged as one check: the
+        exposure the sheet decided is the one `contact` decides for what it
+        was given, each verdict is contact's, and each thumbnail is the
+        print contact makes with its marks where the verdict puts them
+        (`judge_common_cell`). Returns the replay."""
+        replay = self.replay_of(sheet)
+        problems: list[str] = []
+        mine = sheet.exposure
+        if mine is None:
+            problems.append(f"the sheet decided no exposure: "
+                            f"{sheet.exposure_error}")
+        else:
+            theirs = replay.exposure
+            if (not np.allclose(mine.scales, theirs.scales, rtol=1e-9, atol=0)
+                    or tuple(mine.counts) != tuple(theirs.counts)
+                    or mine.blue_gain != theirs.blue_gain):
+                problems.append(
+                    f"the sheet decided scales {tuple(mine.scales)} counts "
+                    f"{tuple(mine.counts)} blue gain {mine.blue_gain}; "
+                    f"contact decides {tuple(theirs.scales)} "
+                    f"{tuple(theirs.counts)} {theirs.blue_gain}")
+            for n, cell in replay.cells.items():
+                held, want = sheet.verdicts.get(n), cell.verdict
+                if (held is None) != (want is None) or (
+                        held is not None and (held.over, held.under,
+                                              held.reasons)
+                        != (want.over, want.under, want.reasons)):
+                    problems.append(f"frame {n}: the sheet's verdict is not "
+                                    "contact's")
+        for n, shot in sorted(names.items()):
+            label = sheet._captions.get(n)
+            caption = label.cget("text") if label is not None else ""
+            problems += [f"frame {n}: {p}" for p in judge_common_cell(
+                self.shot_array(shot), replay.cells[n], caption)]
+        marked = sorted(n for n, c in replay.cells.items()
+                        if c.verdict is not None and c.verdict.marked)
+        self.check(step, what, "fail" if problems else "pass",
+                   "; ".join(problems) or
+                   f"{len(names)} thumbnails, marked by the verdict: "
+                   f"{marked or 'none'}", list(names.values()))
+        return replay
+
+    def move_slider(self, sheet, key: str, value: float) -> None:
+        """A slider moved to ``value`` as a drag would: the scale set, the
+        sheet's own handler run, and the cells drawn at once rather than
+        after the redraw's wait."""
+        sheet.c_stops[key].set(value)
+        sheet._slider_moved()
+        sheet.redraw_now()
+        self.settle(3)
+
+    def _marks(self, replay, kind: str, channel: str | None = None) -> list[int]:
+        """The frames the verdicts mark ``kind`` -- ``over`` or ``thin`` --
+        for ``channel`` where one is named, by the reason they carry."""
+        found = []
+        for n, cell in replay.cells.items():
+            verdict = cell.verdict
+            if verdict is None:
+                continue
+            if channel is None:
+                if (verdict.over if kind == "over"
+                        else verdict.under and not verdict.over):
+                    found.append(n)
+            elif any((r.startswith("clips:") and r.endswith(f"of {channel}"))
+                     if kind == "over"
+                     else (r.startswith("thin:") and f": {channel} peaks" in r)
+                     for r in verdict.reasons):
+                found.append(n)
+        return sorted(found)
+
+    def _slider_extremes(self, sheet, key: str, limit: float, sign: int
+                         ) -> None:
+        """A slider to each end, shot and judged: the end that takes more
+        exposure through the scan must mark frames *over* and the other
+        *thin*, each with its reason under the picture.
+
+        ``sign`` is `contact.print_sign`: the sliders read like a print
+        editor, so on a negative the print's plus is the scan's minus. Where
+        the exposure is held there -- the channel's timer, black and
+        white's cap, blue's floor -- an absent mark is said, not failed."""
+        step = "the common exposure"
+        channel = None if key == "overall" else key
+        index = None if channel is None else ("red", "green", "blue").index(key)
+        for scan_more, kind in ((True, "over"), (False, "thin")):
+            value = (1 if scan_more else -1) * sign * limit
+            self.move_slider(sheet, key, value)
+            names = self.shoot_cells(f"common-{key}-{value:+.1f}", sheet)
+            where = f"the {key} slider at {value:+.2f} stops"
+            replay = self.judge_common(
+                step, f"{where}: thumbnails are contact's print, red marks "
+                "where the verdict puts them", sheet, names)
+            self.check(step, f"{where} reads {value:+.2f}",
+                       sheet.l_stops[key].get() == f"{value:+.2f}",
+                       sheet.l_stops[key].get())
+            found = self._marks(replay, kind, channel)
+            held = (sheet.exposure.limited[index] if index is not None
+                    and sheet.exposure is not None else "")
+            words = "clip (red solid, with the wash)" if kind == "over" else (
+                "go thin (the wash)")
+            if found:
+                status, detail = "pass", f"frames {found}"
+            elif held:
+                status, detail = "warn", (
+                    f"no frame marked {kind}: {key}'s exposure is held "
+                    f"there ({held})")
+            else:
+                status, detail = "fail", f"no frame marked {kind}"
+            self.check(step, f"{where}: frames {words}, each with its "
+                       "reason in its caption", status, detail,
+                       [names[n] for n in found if n in names][:3])
+
+    def _uniform_move(self, key: str, before, now, was, shot) -> None:
+        """A slider moved by half a stop: every frame has moved the same
+        number of levels, read off the two thumbnails (`interior_shift`) and
+        compared with what the frozen mapping says (`expected_shift`) -- a
+        frame the exposure marks before and after moves by what the wash
+        leaves of it, and a frame marked in one picture only is left out. A
+        sheet that stretched each frame afresh would move them by different
+        amounts, and a slider that shifted one frame would leave the
+        others."""
+        step = "the common exposure"
+        want, rows, left_out = measure_shifts(
+            before, now, {n: self.shot_array(v) for n, v in was.items()},
+            {n: self.shot_array(v) for n, v in shot.items()})
+        what = f"the {key} slider +0.5 stops moves every frame alike"
+        if float(np.abs(want).max()) < 1.0:
+            self.check(step, what, "warn", "the exposure the sheet sends "
+                       f"moved by under a level ({want.round(2).tolist()}): "
+                       "held at a limit, so there is nothing to compare")
+            return
+        if len(rows) < 2:
+            self.check(step, what, "warn",
+                       f"only {len(rows)} frame(s) comparable -- marked alike "
+                       f"before and after, and large enough (left out: "
+                       f"{left_out})")
+            return
+        off = [(n, [round(m - w, 2) for m, w in zip(moved, want)])
+               for n, moved in rows
+               if any(abs(m - w) > SHIFT_TOLERANCE
+                      for m, w in zip(moved, want))]
+        self.check(step, what, "fail" if off else "pass",
+                   (f"frames {[n for n, _ in off]} are off the expected "
+                    f"{want.round(2).tolist()} levels by {off}") if off else
+                   f"{len(rows)} frames, each moved {want.round(1).tolist()} "
+                   f"levels (R, G, B) within {SHIFT_TOLERANCE}")
+
+    def _common_exposure(self) -> None:
+        """The sheet's "meter all frames the same", pressed through: the
+        switch, each rule, each slider to each end, the prescan taken again,
+        and the switch off again -- after which the sheet is as the next step
+        expects it (switch off, sliders at 0, no look pending)."""
+        import tools.gui as gui
+        from rps7200 import contact, preview
+        from rps7200.session import look_prescans
+
+        name = "the common exposure"
+        app = self.app
+        sheet = app.sheet
+        if sheet is None or not sheet.alive():
+            self.check(name, "the sheet is open after the walk", False)
+            return
+        top = sheet.top
+        label, look_label = "meter all frames the same", (
+            "Prescan again at this exposure")
+        film = str(sheet.v_options["film"].get())
+        sign = contact.print_sign(film)
+
+        # (1) the switch off: judged as the sheet's thumbnails always are,
+        # and each one the per-frame stretch it always was.
+        self.check(name, "the sheet starts with the switch off and every "
+                   "slider at 0", not sheet.common_on
+                   and sheet.common == contact.Common(), repr(sheet.common))
+        off = self.shoot_cells("common-off", sheet)
+        self.check(name, "a thumbnail per frame with the switch off",
+                   len(off) == len(sheet.frames) > 0,
+                   f"{len(off)} of {len(sheet.frames)}")
+        self.judge_shots(name, list(off.values()))
+
+        def per_frame(shots: dict[int, str]) -> list[str]:
+            """Frames whose thumbnail is not preview.render's own stretch,
+            or whose caption gives a reason: what the sheet drew before
+            there was a switch."""
+            wrong = []
+            for r in sheet.frames:
+                cuts = (preview.channel_levels(r.levels, "RGB")
+                        if getattr(r, "levels", None) is not None else None)
+                want = gui.paint_edges(
+                    preview.render(sheet._cell_pixels(r), "RGB",
+                                   app.v_invert.get(), cuts=cuts),
+                    sheet.edges.get(r.number), r.rotation, r.flipped)
+                label = sheet._captions.get(r.number)
+                caption = label.cget("text") if label is not None else ""
+                if (r.number not in shots or not np.array_equal(
+                        self.shot_array(shots[r.number]), want)
+                        or "clips:" in caption or "thin:" in caption):
+                    wrong.append(f"frame {r.number}")
+            return wrong
+        wrong = per_frame(off)
+        self.check(name, "switch off: every thumbnail is the per-frame "
+                   "stretch it always was, with no mark and no reason",
+                   not wrong, ", ".join(wrong), list(off.values()))
+
+        # (2) the switch on.
+        self.press(label, top)
+        self.settle()
+        controls = {"the rule box": sheet.c_rule,
+                    **{f"the {k} slider": w for k, w in sheet.c_stops.items()}}
+        hidden = [what for what, w in controls.items()
+                  if not w.winfo_ismapped()]
+        self.check(name, "the switch shows the rule box and four sliders",
+                   sheet.common_on and len(sheet.c_stops) == 4 and not hidden,
+                   f"not drawn: {hidden}")
+        self.check(name, "and the meter box is greyed, the roll not metered",
+                   str(sheet.c_meter["state"]) == "disabled"
+                   and "not metered" in sheet.l_meter.cget("text"),
+                   f"{sheet.c_meter['state']} / {sheet.l_meter.cget('text')}")
+        self.check(name, "an exposure is decided and the look button offered",
+                   sheet.exposure is not None
+                   and self.state_of(look_label, top) == "normal",
+                   f"{sheet.exposure_error or 'exposure decided'}; button "
+                   f"{self.state_of(look_label, top)}")
+        if sheet.exposure is None:
+            return
+        on = self.shoot_cells("common-on", sheet)
+        differ = [n for n in on if not np.array_equal(
+            self.shot_array(on[n]), self.shot_array(off[n]))]
+        walked = [r.number for r in sheet.frames if not gui.is_blank(r)]
+        self.check(name, "the thumbnails now differ from the per-frame ones",
+                   "pass" if set(walked) <= set(differ) else
+                   ("warn" if differ else "fail"),
+                   f"{len(differ)} of {len(on)} differ; walked {walked}",
+                   list(on.values()))
+        base = self.judge_common(
+            name, "switch on, median, sliders at 0: thumbnails are contact's "
+            "print, red marks where the verdict puts them", sheet, on)
+        self.facts.setdefault("common_exposure", {})["median"] = [
+            round(float(v), 4) for v in sheet.exposure.scales]
+
+        # (3) each rule, through the rule box.
+        scales: dict[str, tuple[float, ...]] = {}
+        for rule in contact.RULES:
+            sheet.v_rule.set(rule)
+            sheet.c_rule.event_generate("<<ComboboxSelected>>")
+            self.settle(3)
+            sheet.redraw_now()
+            self.check(name, f"the rule box sets {rule!r}",
+                       sheet.common.rule == rule, sheet.common.rule)
+            if sheet.exposure is None:
+                continue
+            shots = self.shoot_cells(f"common-rule-{rule.replace(' ', '-')}",
+                                     sheet)
+            replay = self.judge_common(
+                name, f"rule {rule!r}: thumbnails are contact's print, red "
+                "marks where the verdict puts them", sheet, shots)
+            scales[rule] = tuple(float(v) for v in sheet.exposure.scales)
+            self.facts["common_exposure"][rule] = [
+                round(v, 4) for v in scales[rule]]
+            if rule == "none clip":
+                over = self._marks(replay, "over")
+                self.check(name, "none clip: no frame is over, by its "
+                           "definition", not over, f"over: {over}")
+        if len(scales) == len(contact.RULES):
+            median, clip = scales["median"], scales["none clip"]
+            self.check(name, "none clip never takes more exposure than the "
+                       "median, in any channel",
+                       all(c <= m * (1 + 1e-9) for c, m in zip(clip, median)),
+                       f"none clip {clip}, median {median}")
+            self.check(name, "the rules give different exposures where the "
+                       "walk's frames meter differently",
+                       "pass" if len(set(scales.values())) > 1 else "warn",
+                       "; ".join(f"{k} {v}" for k, v in scales.items())
+                       + ("" if len(set(scales.values())) > 1 else
+                          " -- all three equal: the walked frames meter "
+                          "alike, which the rules document"))
+        sheet.v_rule.set("median")
+        sheet.c_rule.event_generate("<<ComboboxSelected>>")
+        self.settle(3)
+        sheet.redraw_now()
+        back = self.shoot_cells("common-rule-median-again", sheet)
+        self.check(name, "median again draws what it drew first",
+                   sheet.common.rule == "median" and all(
+                       np.array_equal(self.shot_array(back[n]),
+                                      self.shot_array(on[n])) for n in on),
+                   sheet.common.rule, list(back.values()))
+
+        # (4) each slider: half a stop (every frame moves alike), then each
+        # end (red marks, with their reasons), then a double-click.
+        for key in ("overall", "red", "green", "blue"):
+            limit = (gui.COMMON_OVERALL_STOPS if key == "overall"
+                     else gui.COMMON_CHANNEL_STOPS)
+            self.move_slider(sheet, key, 0.5)
+            half = self.shoot_cells(f"common-{key}-half", sheet)
+            now = self.judge_common(
+                name, f"the {key} slider at +0.50 stops: thumbnails are "
+                "contact's print, red marks where the verdict puts them",
+                sheet, half)
+            self._uniform_move(key, base, now, on, half)
+            self._slider_extremes(sheet, key, limit, sign)
+            self.move_slider(sheet, key, 0.5)
+            # A double-click is two clicks in a row: Tk will not generate a
+            # "Double" event, but it counts two presses it is given.
+            scale = sheet.c_stops[key]
+            for _ in range(2):
+                with contextlib.suppress(Exception):
+                    scale.event_generate("<ButtonPress-1>", x=4, y=4)
+                    scale.event_generate("<ButtonRelease-1>", x=4, y=4)
+            self.settle(3)
+            if float(sheet.v_stops[key].get()) == 0.0:
+                self.check(name, f"a double-click on the {key} slider "
+                           "resets it", True)
+            else:
+                self.check(name, f"a double-click on the {key} slider "
+                           "resets it", "warn", "the synthetic double-click "
+                           "did not reach the binding; reset through "
+                           "`_slider_reset`, the binding's own handler")
+                sheet._slider_reset(key)
+            sheet.redraw_now()
+            self.settle(3)
+            again = self.shoot_cells(f"common-{key}-reset", sheet)
+            self.check(name, f"the {key} slider at 0 draws what it drew "
+                       "before it was touched", sheet.common == contact.Common()
+                       and all(np.array_equal(self.shot_array(again[n]),
+                                              self.shot_array(on[n]))
+                               for n in on), repr(sheet.common),
+                       list(again.values()))
+
+        # (5) the prescan again at this exposure: a look walk.
+        self.press("All", top)
+        self.settle()
+        wanted = sorted(n for n in sheet.chosen() if n in walked)
+        scales_before = tuple(sheet.exposure.scales)
+        folder = Path(app._sheet_roll)
+        listing = fingerprint(folder)
+        survey, results = len(app.survey), len(app.results)
+        spoken = len(DIALOGS)
+        self.press(look_label, top)
+        asked = self.dialogs_since(spoken)
+        question = [d for d in asked if d["title"] == look_label]
+        self.check(name, "the look asks before the film moves, once, and "
+                   "says what it will do",
+                   len(question) == 1 and question[0]["kind"] == "askokcancel"
+                   and "again at the sheet's exposure" in question[0]["message"]
+                   and "nothing is written in the strip's folder"
+                   in question[0]["message"],
+                   " | ".join(f"{d['kind']} {d['title']}: {d['message'][:120]}"
+                              for d in asked))
+        self.check(name, "the look walk ends", self.idle(300))
+        self.check(name, "and no look is left running", not app._look_running)
+        self.until(lambda: sheet.looks and all(
+            lk.entry is not None for lk in sheet.looks.values()), 30)
+        self.check(name, "a look reached the sheet for every ticked frame "
+                   "that holds a picture",
+                   sorted(sheet.looks) == wanted,
+                   f"looks {sorted(sheet.looks)}, wanted {wanted}")
+        said = sheet.l_looks.cget("text")
+        exact = "taken at the exposure now chosen" in said
+        # A look is an RGB pass, which the timer can hold below what an RGBI
+        # scan's blue will see: the question says so then, and the sheet says
+        # how far off the look was taken. Both are said, neither is a fault.
+        short = bool(question) and "cannot give" in question[0]["message"]
+        reads = ("read from a prescan taken again" in said
+                 and f"{len(wanted)} of {len(walked)}" in said)
+        near = ("pass" if exact else "warn"
+                if short and "stops from where they were taken" in said
+                else "fail")
+        self.check(name, "the sheet's line says its verdicts are read from "
+                   "a prescan taken again, and how near the chosen exposure",
+                   near if reads else "fail",
+                   said + ("" if exact else
+                           " -- the look could not reach the scan's exposure "
+                           "in a channel, as the question said" if short else
+                           " -- and the question did not say why"))
+        self.check(name, "the looks are 16-bit pictures",
+                   all(lk.image.dtype == np.uint16
+                       for lk in sheet.looks.values()),
+                   str({lk.image.dtype.name for lk in sheet.looks.values()}))
+        self.check(name, "the survey, the filmstrip and the results are as "
+                   "the walk left them: a look is the sheet's alone",
+                   len(app.survey) == survey and len(app.results) == results
+                   and not any(r.kind == "look" for r in app.results),
+                   f"survey {survey} -> {len(app.survey)}, results {results}"
+                   f" -> {len(app.results)}")
+        after = fingerprint(folder)
+        moved = sorted(k for k in set(listing) | set(after)
+                       if listing.get(k) != after.get(k))
+        self.check(name, "the strip's folder holds exactly what it held",
+                   not moved, ", ".join(moved[:6]))
+        filed = look_prescans(app.session.root, folder, app._sheet_walk())
+        self.check(name, "each look is filed in the library, found by its "
+                   "walk", sorted(filed) == wanted,
+                   f"filed {sorted(filed)}, wanted {wanted}")
+        for number, entry in sorted(filed.items()):
+            status, detail, _ = bit_true(entry)
+            self.check(name, f"look of frame {number} is bit-true to its "
+                       "stored source, replayed at the exposure it names",
+                       status, f"{entry.name}: {detail}")
+        self.check(name, "the default exposure did not move when the looks "
+                   "came in (it is the walk's)",
+                   np.allclose(sheet.exposure.scales, scales_before,
+                               rtol=1e-9, atol=0),
+                   f"{scales_before} -> {tuple(sheet.exposure.scales)}")
+        looked = self.shoot_cells("common-looked", sheet)
+        self.judge_common(
+            name, "after the look: thumbnails are contact's print of the "
+            "look where there is one, red marks where its verdict puts them",
+            sheet, looked)
+
+        # (6) the switch off again: as it was at the start, bit for bit.
+        self.press(label, top)
+        self.settle()
+        sheet.redraw_now()
+        final = self.shoot_cells("common-off-again", sheet)
+        self.check(name, "the switch off hides the rule box and sliders, and "
+                   "the meter box is back",
+                   not sheet.common_on and not sheet.p_common.winfo_ismapped()
+                   and str(sheet.c_meter["state"]) == "readonly"
+                   and sheet.l_meter.cget("text") == "",
+                   f"{sheet.c_meter['state']} / {sheet.l_meter.cget('text')}")
+        wrong = per_frame(final)
+        same = [n for n in off if not np.array_equal(
+            self.shot_array(off[n]), self.shot_array(final[n]))]
+        self.check(name, "switch off again: every thumbnail is exactly what "
+                   "it was before the switch was touched, and the per-frame "
+                   "stretch", not same and not wrong,
+                   f"changed since the start: {same}; not the stretch: "
+                   f"{wrong}", list(final.values()))
+        self.judge_shots(name, list(final.values()))
+        self.check(name, "the sheet is left as the next step expects it: "
+                   "switch off, rule median, sliders at 0, nothing running",
+                   not sheet.common_on and sheet.common == contact.Common()
+                   and not app._look_running and not app.busy,
+                   repr(sheet.common))
 
     def _scan_chosen(self) -> None:
         name = "scanning from the sheet"

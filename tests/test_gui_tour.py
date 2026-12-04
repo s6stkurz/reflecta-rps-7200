@@ -514,3 +514,199 @@ def test_send_prints_an_answer_a_cp1252_console_cannot_show(tmp_path,
     assert tour.send(folder, timeout=5) == 0
     console.flush()
     assert b"strip 2" in raw.getvalue()
+
+
+# --- the contact sheet's one exposure: judging a thumbnail with red marks ---
+
+
+def _replay(rule="median", overall=0.0, channels=(0.0, 0.0, 0.0), count=4,
+            film="negative", infrared=False):
+    """`tour.replay_common` of a synthetic negative strip, nothing painted."""
+    from conftest import negative_prescan
+    from rps7200 import contact, preview
+
+    def cell(n):
+        image = negative_prescan(float(n), seed=n)
+        pixels = preview.sample(image, 0.5, 0.0, 0.0, image.shape[1] // 2,
+                                image.shape[0] // 2)
+        return SimpleNamespace(number=n, blank=False, walked=image,
+                               pixels=pixels, look=None, paint=lambda a: a)
+
+    cells = [cell(n) for n in range(1, count + 1)]
+    common = contact.Common(rule=rule, overall=overall, channels=channels)
+    return tour.replay_common(cells, common, film, infrared)
+
+
+def _caption(cell):
+    verdict = cell.verdict
+    return "; ".join(verdict.reasons) if verdict and verdict.marked else ""
+
+
+def _over_and_unmarked():
+    """A replay that marks some frame over, and one that marks none, with
+    the same frames."""
+    spoilt = _replay(overall=-3.0)       # a negative: the print's minus is more exposure
+    clean = _replay(rule="none clip")
+    return spoilt, clean
+
+
+def test_a_frame_drawn_as_contact_draws_it_has_no_problem():
+    spoilt, clean = _over_and_unmarked()
+    marked = [c for c in spoilt.cells.values()
+              if c.verdict is not None and c.verdict.over]
+    assert marked, "the exposure that takes 3 stops more should clip a frame"
+    for replay in (spoilt, clean):
+        for cell in replay.cells.values():
+            assert tour.judge_common_cell(cell.marked, cell, _caption(cell)) \
+                == [], cell.number
+    # and the unmarked ones are exactly their plain print
+    assert all(np.array_equal(c.marked, c.plain) for c in clean.cells.values())
+
+
+def test_a_red_pixel_the_verdict_does_not_call_clipped_is_a_defect():
+    from rps7200 import contact
+
+    spoilt, clean = _over_and_unmarked()
+    over = next(c for c in spoilt.cells.values() if c.verdict.over)
+    shot = over.marked.copy()
+    free = np.argwhere(~over.rail & ~over.edge_mask)[0]
+    shot[tuple(free)] = contact.MARK_RGB
+    problems = tour.judge_common_cell(shot, over, _caption(over))
+    assert any("painted red that the verdict does not call clipped" in p
+               for p in problems), problems
+    # on a frame the verdict does not mark at all
+    plain = next(iter(clean.cells.values()))
+    shot = plain.marked.copy()
+    shot[3, 3] = contact.MARK_RGB
+    problems = tour.judge_common_cell(shot, plain, _caption(plain))
+    assert any("painted red that the verdict does not call clipped" in p
+               for p in problems), problems
+
+
+def test_a_pixel_the_verdict_says_would_clip_must_be_painted():
+    spoilt, _ = _over_and_unmarked()
+    over = next(c for c in spoilt.cells.values() if c.verdict.over)
+    shot = over.marked.copy()
+    gone = np.argwhere(over.rail & ~over.edge_mask)[0]
+    shot[tuple(gone)] = over.plain[tuple(gone)]
+    problems = tour.judge_common_cell(shot, over, _caption(over))
+    assert any("would clip are not painted red" in p for p in problems), problems
+
+
+def test_a_wash_on_a_frame_the_verdict_does_not_mark_is_a_defect():
+    from rps7200 import contact
+
+    spoilt, clean = _over_and_unmarked()
+    cell = next(iter(clean.cells.values()))
+    washed = np.rint(cell.plain * (1 - contact.TINT_ALPHA)
+                     + np.asarray(contact.MARK_RGB) * contact.TINT_ALPHA
+                     ).astype(np.uint8)
+    problems = tour.judge_common_cell(washed, cell, "")
+    assert any("a wash or marks where there is nothing to mark" in p
+               for p in problems), problems
+
+
+def test_a_marked_frame_must_be_washed_and_must_say_why():
+    spoilt, _ = _over_and_unmarked()
+    over = next(c for c in spoilt.cells.values() if c.verdict.over)
+    # drawn plain: the wash is missing
+    problems = tour.judge_common_cell(over.plain, over, _caption(over))
+    assert any("differ from the wash and marks" in p for p in problems), problems
+    # drawn right, but the caption gives no reason
+    problems = tour.judge_common_cell(over.marked, over, "frame 3")
+    assert any("its caption does not say" in p for p in problems), problems
+    # a verdict that marks and gives no reason at all
+    mute = SimpleNamespace(**{**vars(over), "verdict": SimpleNamespace(
+        over=True, under=False, marked=True, reasons=())})
+    problems = tour.judge_common_cell(over.marked, mute, "")
+    assert "marked with no reason" in problems, problems
+
+
+def test_a_caption_that_gives_a_reason_on_an_unmarked_frame_is_a_defect():
+    _, clean = _over_and_unmarked()
+    cell = next(iter(clean.cells.values()))
+    problems = tour.judge_common_cell(cell.marked, cell,
+                                      "clips: 3.1% of blue")
+    assert any("gives reasons though the verdict marks nothing" in p
+               for p in problems), problems
+
+
+def test_a_band_under_the_marks_is_still_a_band():
+    spoilt, clean = _over_and_unmarked()
+    cell = next(iter(clean.cells.values()))
+    banded = cell.plain.copy()
+    banded[:, -12:] = banded[:, -13:-12]
+    mine = SimpleNamespace(**{**vars(cell), "plain": banded, "marked": banded})
+    problems = tour.judge_common_cell(banded, mine, "")
+    assert any("the picture under the marks: band" in p for p in problems), problems
+
+
+def _drawn(replay):
+    return {n: c.marked for n, c in replay.cells.items()}
+
+
+def test_a_slider_moves_every_frame_by_the_same_levels():
+    """What the tour reads off two thumbnails, on contact's own: a move of
+    the print is the same number of levels on every frame and in each channel
+    the span the cuts give -- unmarked frames at their full amount, marked
+    ones by what the wash leaves of it."""
+    for start, end in ((-0.25, 0.0), (0.5, 1.0)):
+        before, after = _replay(overall=start), _replay(overall=end)
+        marked = [c.verdict.marked for c in before.cells.values()]
+        want, rows, left = tour.measure_shifts(before, after, _drawn(before),
+                                               _drawn(after))
+        # a move worth measuring (a channel held at the timer's top does not
+        # move, and is measured as 0 too)
+        assert np.abs(want).max() > 3, want
+        assert len(rows) >= 2, (start, end, left, marked)
+        for n, moved in rows:
+            assert all(abs(m - w) <= tour.SHIFT_TOLERANCE
+                       for m, w in zip(moved, want)), (n, moved, want)
+
+
+def test_a_frame_marked_in_one_picture_only_is_left_out_of_the_comparison():
+    before, after = _replay(overall=0.0), _replay(overall=0.5)
+    assert not any(c.verdict.marked for c in before.cells.values())
+    assert all(c.verdict.marked for c in after.cells.values())
+    _, rows, left = tour.measure_shifts(before, after, _drawn(before),
+                                        _drawn(after))
+    assert rows == [] and left == [1, 2, 3, 4]
+
+
+def test_a_frame_stretched_afresh_does_not_move_with_the_others():
+    """A sheet that stretched each frame to its own levels would show the
+    slider moving nothing, or different amounts: the measure sees it."""
+    before, after = _replay(overall=-0.25), _replay(overall=0.0)
+    drawn = _drawn(after)
+    drawn[2] = _drawn(before)[2]                      # frame 2 did not move
+    want, rows, _ = tour.measure_shifts(before, after, _drawn(before), drawn)
+    off = [n for n, moved in rows
+           if any(abs(m - w) > tour.SHIFT_TOLERANCE
+                  for m, w in zip(moved, want))]
+    assert off == [2]
+    # one channel left alone
+    drawn = _drawn(after)
+    drawn[3] = np.concatenate(
+        [drawn[3][..., :1], _drawn(before)[3][..., 1:2], drawn[3][..., 2:]],
+        axis=2)
+    _, rows, _ = tour.measure_shifts(before, after, _drawn(before), drawn)
+    moved = dict(rows)[3]
+    assert abs(moved[1]) < 1e-9 and abs(want[1]) > tour.SHIFT_TOLERANCE
+
+
+def test_pixels_a_move_would_clip_are_not_read_as_a_shift():
+    before = np.full((10, 10, 3), 250, np.uint8)
+    after = before.copy()
+    after[..., 0] = 255                            # clipped, not moved
+    moved, count = tour.interior_shift(before, after, (3.0, 0.0, 0.0))
+    assert moved[0] is None and count == 0
+    assert moved[1] == 0.0
+
+
+def test_the_common_exposure_runs_after_the_sheet_and_before_it_is_scanned_from():
+    import inspect
+
+    source = inspect.getsource(tour.Tour.run_main)
+    assert (source.index("self._sheet)")
+            < source.index("self._common_exposure)")
+            < source.index("self._scan_chosen)"))

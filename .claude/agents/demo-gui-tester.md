@@ -94,8 +94,8 @@ do not fix it.
    After the tour, the window is calibrated and already holds a walk, a sheet
    and rolls. A `--no-tour` window holds nothing and is not calibrated. To
    bring it to a state, call the tour's own steps in order: `t._calibrate()`,
-   `t._prescan_and_scan()`, `t._walk()`, `t._sheet()`, `t._scan_chosen()`,
-   `t._stopped_roll()`.
+   `t._prescan_and_scan()`, `t._walk()`, `t._sheet()`, `t._common_exposure()`,
+   `t._scan_chosen()`, `t._stopped_roll()`.
 
    Send Python into it. It runs on the window's thread, and whatever it
    prints comes back:
@@ -130,6 +130,28 @@ do not fix it.
    before selecting another row. Close the window with a send of
    `app.on_close()`. Say in the report what you drove this way; a finding
    from here is as good as one from the tour.
+
+## The contact sheet's one exposure: red marks on purpose
+
+The step "the common exposure" presses the sheet's switch "meter all frames
+the same", each rule, each of the four sliders to half a stop and to each end,
+and "Prescan again at this exposure" (a look walk), then the switch off again.
+With the switch on, a thumbnail is the print at the roll's one exposure and
+carries red marks **on purpose**: a translucent red wash over a frame the
+exposure spoils (over: clipped; thin: too little) and solid red pixels where
+an over frame would clip, with the reason ("clips: 3.1% of blue", "thin: red
+peaks at 0.31") written under it. The tour judges each such thumbnail against
+`contact` replayed from what the sheet holds, and reads the marks off the
+verdict, so it does not call them clipping. **BROKEN:** red on a frame the
+sheet does not mark, red pixels the verdict does not call clipped, a mark with
+no reason under it (or a reason under an unmarked frame), a wash with no mark,
+or a slider that moves one frame and not the others. By eye, look at the
+`common-*` shots in the contact sheets: a marked frame must read as a picture
+under the wash, solid red only on a frame that carries a "clips" reason, and
+`common-off-again` must be the same plain thumbnails as `common-off`. Expected warnings, each said in its detail: a
+slider whose channel is held at the timer's top has no frame to mark there, and
+with infrared on the look is an RGB pass that cannot always reach the scan's
+blue, so the sheet says how many stops off it was taken.
 
 ## Facts about the demo that are not bugs
 

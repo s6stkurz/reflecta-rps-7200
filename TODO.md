@@ -91,6 +91,57 @@ Found by its review and its tools; none makes a frame land somewhere wrong.
   than moving it wrongly. Re-run `tools/registration_margin.py --holds` once
   such film is in the library; it reports both tests' margins.
 
+### Left open by the common exposure sheet, 2026-12-04 (`feat/common-exposure-sheet`)
+
+The sheet's "meter all frames the same", meter `fixed` and the look walk
+(CLAUDE.md, *A roll scanned at one exposure*). Built and run on the demo
+stand-in only; nothing below has touched the scanner.
+
+- **The clipped fraction behind the red marks is unmeasured.** The prediction
+  was measured on the 2026-09-20 ladder (`tools/contact_ladder.py`: median
+  level error about 1%, 95th percentile about 7%, blue 2.4% at the median from
+  an 8-bit prescan at the base exposure), but **no rung of that ladder clips**,
+  so the rail columns of its table read 0.00 pt (0.01 at the 95th) and
+  "over/not-over agrees on 100%" holds trivially. *Needs:* a ladder whose upper rungs reach the rail on
+  a frame or two (it costs scanner time: ask first), then
+  `tools/contact_ladder.py` again. Until then the 0.5% line (`OVER_CLIPPED`)
+  and a mark's red pixels are a prediction nobody has compared with a pass.
+- **The first look walk and the first fixed roll have not run on the
+  scanner.** Each is an "ask Stefan first" run: a look is a walk's cost
+  (its confirmation gives the time) at an exposure of its own, a fixed roll
+  sends no metering probe and writes the counts and blue's gain as decided
+  (`PROTOCOL_REVISION` 17). What to look at the first time: that
+  `tools/library.py verify` passes the look's entries, that a look whose blue
+  the timer caps says so in its question, and each delivered frame's exposure
+  against the sheet's line.
+- **The RGBI blue headroom is the film's constant, not each frame's**
+  (`blue_rgbi_headroom`: 4.98-5.02 on colour negative, ~9.6 on black and
+  white, 17.7-20.4 on a slide). Both the sheet's blue and the look's RGB
+  equivalent of it (`contact.look_scales`) use it. Whether it moves from one
+  frame to the next is unmeasured; a frame that departs from it is scanned at
+  the sheet's exposure all the same.
+- **The default exposure comes from every non-blank walked frame, ticked or
+  not** (`_ContactSheet._walked`): ticking a frame to scan it must not move
+  the exposure of the frames beside it. The alternative -- the default from the
+  ticked frames only, so a keeper strip is exposed for its keepers -- is
+  Stefan's call and was not asked.
+- **A resumed fixed roll is not resumed fixed from the Roll button.** What is
+  true, by reading the code and not run: a reopened sheet gets its exposure
+  back from `approved.json`'s `exposure` block, else the sheet's saved state,
+  else the roll's own settings (`common_from_settings`), and the sheet's
+  "Scan chosen frames" with the switch on commissions `fixed` again. The
+  window's own meter box is not given `fixed` (`restorable` drops it) and
+  `exposure_scale` is in neither `RESTORABLE` nor `ROLL_CONTROLS`, so the Roll
+  button, which builds its `Roll` from the box (`meter=self.v_meter.get()`), would
+  scan the remaining frames metered as the box says. *Proposal:* say so in the
+  Roll button's question where the strip was scanned `fixed`.
+- **`make run-sheet` on a strip outside the window's rolls refuses the look
+  button on press**, not before: the button is offered wherever an exposure is
+  decided and `on_look_chosen` says "not under this window's rolls folder ...
+  nothing was moved" (a strip shown from outside is refused everything that
+  writes, and a look is filed under its folder's walk). *Proposal:* say it
+  beside the button.
+
 ### Found by the demo-gui-tester, 2026-09-30
 
 Left open when `fix/gui-tour-findings` was merged. Each was seen in the demo
