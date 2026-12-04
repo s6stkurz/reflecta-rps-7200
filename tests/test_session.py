@@ -10201,3 +10201,94 @@ def test_a_walk_added_to_counts_the_walk_and_the_roll_beside_it(tmp_path):
     walk(Roll(frames=1, start_at=1, dry_run=True, name="fresh",
               correct=True), tmp_path, scanner)
     assert scanner.rolls[-1]["aimed_units"] == 0.0
+
+
+# --- a roll scanned at one exposure: meter "fixed" ---------------------------
+#
+# The contact sheet's one exposure for a whole roll. The `Roll` carries the
+# scales and the sheet's account of them; the session refuses a roll that
+# says `fixed` without them before the film moves, hands them to the driver's
+# `scan_roll`, and records them in the roll's settings.
+
+FIXED = (1.5, 2.0, 0.4765)
+FIXED_DECIDED = {"rule": "mid-grey", "overall": 0.5, "channels": [0.0, 0.0, 0.0],
+                 "blue_gain": 10, "blue_gain_short": None,
+                 "limited": ["", "", "floor"]}
+
+
+class RollKwargs(FakeScanner):
+    """A scanner that keeps what its roll was asked."""
+
+    asked: dict
+
+    def scan_roll(self, *a, **kw):
+        self.asked = kw
+        yield from FakeScanner.scan_roll(self, *a, **kw)
+
+
+@pytest.mark.parametrize("job, said", [
+    (Roll(frames=3, resolution=600, meter="fixed", name="strip"),
+     "needs the R, G, B scales"),
+    (Roll(frames=3, resolution=600, meter="fixed", exposure_scale=(1.0, 2.0),
+          name="strip"), "three positive numbers"),
+    (Roll(frames=3, resolution=600, meter="fixed",
+          exposure_scale=(1.0, -1.0, 1.0), name="strip"),
+     "three positive numbers"),
+    (Roll(frames=3, resolution=600, meter="each", exposure_scale=FIXED,
+          name="strip"), "would meter and ignore it"),
+    (Roll(frames=3, resolution=600, meter="none", exposure_scale=FIXED,
+          name="strip"), "would meter and ignore it"),
+])
+def test_a_fixed_roll_without_its_exposure_is_refused_before_the_film_moves(
+        tmp_path, job, said):
+    from conftest import StripScanner
+
+    scanner = StripScanner(at=9)
+    events, _frames = walk(job, tmp_path, scanner)
+    assert scanner.moves == [] and scanner.rolls == []
+    assert not (tmp_path / "rolls" / "strip").exists()
+    failed = kinds(events, "failed")
+    assert failed and said in failed[0].text
+
+
+def test_a_fixed_roll_hands_its_exposure_to_the_driver_and_records_it(
+        tmp_path):
+    scanner = RollKwargs(frames=2)
+    run(Roll(frames=2, resolution=600, infrared=False, meter="fixed",
+             exposure_scale=FIXED, exposure=FIXED_DECIDED, name="strip"),
+        tmp_path, scanner=scanner)
+    assert scanner.asked["meter"] == "fixed"
+    assert scanner.asked["exposure_scale"] == FIXED
+    assert scanner.asked["exposure_decision"] == FIXED_DECIDED
+    roll = json.loads((tmp_path / "rolls" / "strip" / "roll.json").read_text(
+        encoding="utf-8"))
+    assert roll["meter"] == "fixed"
+    for settings in (roll["settings"], roll["runs"][-1]["settings"]):
+        assert settings["meter"] == "fixed"
+        assert settings["exposure_scale"] == list(FIXED)
+        assert settings["exposure"] == FIXED_DECIDED
+    # Per frame, what the pass was sent -- the fixed frame's own counts.
+    assert all(f.get("exposure") for f in roll["frames"])
+
+
+@pytest.mark.parametrize("meter", ["each", "once", "none"])
+def test_the_other_meters_hand_the_driver_no_exposure_and_record_none(
+        tmp_path, meter):
+    scanner = RollKwargs(frames=2)
+    run(Roll(frames=2, resolution=600, infrared=False, meter=meter,
+             name="strip"), tmp_path, scanner=scanner)
+    assert scanner.asked["exposure_scale"] is None
+    assert scanner.asked["exposure_decision"] is None
+    roll = json.loads((tmp_path / "rolls" / "strip" / "roll.json").read_text(
+        encoding="utf-8"))
+    assert "exposure_scale" not in roll["settings"]
+    assert "exposure" not in roll["settings"]
+
+
+def test_a_fixed_roll_is_costed_as_one_that_meters_nothing():
+    """It sends no probe: the same as `none`, whichever the count."""
+    fixed, none, each = (_slide_roll(meter=m) for m in ("fixed", "none", "each"))
+    assert fixed == none
+    assert each.other - fixed.other == pytest.approx(6 * session.METERING_S)
+    assert _slide_roll(meter="fixed", dry_run=True) == _slide_roll(
+        meter="none", dry_run=True)

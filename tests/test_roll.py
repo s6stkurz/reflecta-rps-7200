@@ -29,8 +29,11 @@ from rps7200.direct import (
     SLIDE_PREV,
     FULL_FRAME,
     METER_EACH,
+    METER_FIXED,
+    METER_MODES,
     METER_NONE,
     METER_ONCE,
+    ROLL_METER_MODES,
     SCSI_SLIDE,
     SLIDE_INIT,
     SLIDE_NEXT,
@@ -42,7 +45,8 @@ from rps7200.direct import (
     frame_contrast,
     registration,
 )
-from conftest import FakeTransport, load_tool, settings
+from conftest import (DEVICE_GAIN, DeviceAtCommands, FakeTransport, load_tool,
+                      settings)
 
 
 # --------------------------------------------------------------------------
@@ -3591,3 +3595,288 @@ def test_the_demo_keeps_moves_left_behind_as_the_driver_does():
     assert meta["moves_left_behind"] == [
         {"moves": [DirectScanner.move_record(back)], "then": "went back",
          "from_position": 1}]
+
+
+# --------------------------------------------------------------------------
+# a roll scanned at one exposure: meter "fixed"
+# --------------------------------------------------------------------------
+#
+# The contact sheet decides one exposure for the whole roll, and the roll is
+# scanned at it: no metering probe, the scales and blue's lowered gain written
+# as given. Run on the driver itself, on a device that answers every command,
+# so the commands counted and the counts written are what it sends.
+
+#: Scales as the sheet sends them -- blue held at the scanner's shortest
+#: exposure (3100 counts on a 6506 base), its gain lowered to 10.
+FIXED_SCALES = [1.5, 2.0, 3100 / 6506]
+FIXED_DECISION = {"rule": "mid-grey", "overall": 0.5, "channels": [0, 0, 0],
+                  "blue_gain": 10, "blue_gain_short": None,
+                  "limited": ["", "", "floor"]}
+
+
+def _roll_on_device(monkeypatch, *, meter, frames=2, film="negative",
+                    infrared=True, **kw):
+    from conftest import scanner_at_commands
+
+    scanner, device = scanner_at_commands(monkeypatch)
+    out = list(scanner.scan_roll(
+        frames=frames, resolution=300, infrared=infrared, film=film,
+        meter=meter, shading=False, keep_raw=False, **kw))
+    assert [f.error for f in out] == [None] * frames
+    return scanner, device, out
+
+
+def _written(device):
+    """Every GAIN/OFFSET the device was written: (exposure R, G, B, gain B)."""
+    return [([int.from_bytes(data[i * 2:i * 2 + 2], "little")
+              for i in range(3)], data[14])
+            for op, data in device.sent if op == protocol.SCSI_WRITE_GAIN_OFFSET]
+
+
+def test_fixed_is_a_roll_mode_and_the_windows_meter_box_does_not_offer_it():
+    """The window's box, `tools/gui.py` and `scan_roll --meter` list
+    `METER_MODES`; `fixed` needs the sheet's sliders, so it is not there."""
+    assert METER_MODES == (METER_EACH, METER_ONCE, METER_NONE)
+    assert METER_FIXED == "fixed"
+    assert ROLL_METER_MODES == METER_MODES + (METER_FIXED,)
+
+
+def test_a_fixed_roll_sends_no_metering_probe_and_a_metered_one_does(
+        monkeypatch):
+    """A frame is its 300 dpi prescan and its RGBI pass. Metering adds RGB
+    probe passes (three channels, 300 dpi) between them; fixed adds none."""
+    _s, fixed, _ = _roll_on_device(
+        monkeypatch, meter=METER_FIXED, exposure_scale=FIXED_SCALES,
+        exposure_decision=FIXED_DECISION)
+    _s, each, _ = _roll_on_device(monkeypatch, meter=METER_EACH)
+    fixed_passes = [x["channels"] for x in fixed.passes]
+    each_passes = [x["channels"] for x in each.passes]
+    assert fixed_passes == [3, 4, 3, 4], "prescan and scan, twice"
+    assert len(each_passes) > len(fixed_passes)
+    assert each_passes.count(3) > fixed_passes.count(3), "probes are RGB"
+
+
+def test_a_fixed_roll_writes_the_decided_exposure_and_blues_gain_every_frame(
+        monkeypatch):
+    base = DeviceAtCommands.EXPOSURE
+    scanner, device, out = _roll_on_device(
+        monkeypatch, meter=METER_FIXED, exposure_scale=FIXED_SCALES,
+        exposure_decision=FIXED_DECISION)
+    want = [round(base[0] * 1.5), round(base[1] * 2.0), 3100]
+    for frame in out:
+        assert frame.meta["exposure"][:3] == want
+        assert frame.meta["gain"][2] == 10
+        assert frame.meta["gain"][:2] == list(DEVICE_GAIN[:2])
+        assert frame.meta["exposure_scale"] == pytest.approx(FIXED_SCALES)
+    # What the device was told, not only what the record says.
+    assert ([e for e, g in _written(device) if e == want]
+            and [g for e, g in _written(device) if e == want] == [10, 10])
+    assert scanner.last_metering is None, "nothing was metered"
+
+
+def test_a_fixed_frame_is_filed_with_the_decision_and_not_as_metered(
+        monkeypatch):
+    _s, _d, out = _roll_on_device(
+        monkeypatch, meter=METER_FIXED, exposure_scale=FIXED_SCALES,
+        exposure_decision=FIXED_DECISION)
+    base = DeviceAtCommands.EXPOSURE
+    for frame in out:
+        record = frame.meta["metering"]
+        assert record["method"] == "fixed" and record["source"] == "contact sheet"
+        assert record["film"] == "negative" and record["locked"] is False
+        assert record["infrared"] is True
+        assert record["blue_headroom"] == protocol_headroom("negative")
+        assert record["base_exposure"] == list(base)
+        assert record["base_gain"] == list(DEVICE_GAIN)
+        assert record["scales"] == pytest.approx(FIXED_SCALES, abs=1e-4)
+        assert record["blue_gain"] == 10 and record["blue_gain_short"] is None
+        assert record["limited"] == ["", "", "floor"]
+        assert record["decided"] == {"rule": "mid-grey", "overall": 0.5,
+                                     "channels": [0, 0, 0]}
+        for probe in ("rounds", "levels", "target", "region"):
+            assert probe not in record
+        assert frame.meta["exposure_metered"] is False
+    # Each frame its own copy: a record shared would be edited by the next.
+    assert out[0].meta["metering"] is not out[1].meta["metering"]
+    assert out[0].meta["metering"]["scales"] is not out[1].meta["metering"]["scales"]
+
+
+def protocol_headroom(film):
+    from rps7200.direct import blue_rgbi_headroom
+    return blue_rgbi_headroom(film)
+
+
+def test_scales_alone_get_blues_gain_as_metering_works_it_out(monkeypatch):
+    """The command line hands over three numbers and no decision: blue asked
+    for under the scanner's shortest is held there and its gain takes the
+    rest, as `auto_exposure` does it."""
+    from rps7200.direct import BLUE_EXPOSURE_FLOOR, blue_gain_for
+
+    _s, _d, out = _roll_on_device(
+        monkeypatch, meter=METER_FIXED, frames=1,
+        exposure_scale=[1.0, 1.0, 0.3])
+    want_gain, _ = blue_gain_for(6506 * 0.3 / BLUE_EXPOSURE_FLOOR, 21)
+    meta = out[0].meta
+    assert meta["exposure"][2] == BLUE_EXPOSURE_FLOOR
+    assert meta["gain"][2] == want_gain < 21
+    assert meta["metering"]["blue_gain"] == want_gain
+    assert meta["metering"]["decided"] == {}
+    assert meta["metering"]["limited"] == ["", "", "floor"]
+
+
+@pytest.mark.parametrize("meter, scale, said", [
+    (METER_FIXED, None, "needs the R, G, B scales"),
+    (METER_FIXED, [1.0, 2.0], "three positive numbers"),
+    (METER_FIXED, [1.0, 0.0, 1.0], "three positive numbers"),
+    (METER_FIXED, [1.0, float("nan"), 1.0], "three positive numbers"),
+    (METER_FIXED, [1.0, float("inf"), 1.0], "three positive numbers"),
+    (METER_FIXED, ["a", 1.0, 1.0], "three positive numbers"),
+    (METER_EACH, [1.0, 1.0, 1.0], "would meter and ignore it"),
+    (METER_NONE, [1.0, 1.0, 1.0], "would meter and ignore it"),
+])
+def test_a_fixed_roll_without_a_usable_exposure_is_refused_before_a_command(
+        monkeypatch, meter, scale, said):
+    from conftest import scanner_at_commands
+
+    scanner, device = scanner_at_commands(monkeypatch)
+    with pytest.raises(ValueError, match=said):
+        list(scanner.scan_roll(frames=2, resolution=300, infrared=True,
+                               meter=meter, exposure_scale=scale))
+    assert device.sent == [], "something was sent for a roll that cannot run"
+
+
+def test_an_exposure_the_timer_would_wrap_is_refused_before_the_film_moves(
+        monkeypatch):
+    """Past 65535 the timer wraps and the pass comes out darker: red at x7 of
+    9604 is 67228. Refused after READ GAIN/OFFSET, the one thing sent."""
+    from conftest import scanner_at_commands
+
+    scanner, device = scanner_at_commands(monkeypatch)
+    with pytest.raises(ValueError, match="65535"):
+        list(scanner.scan_roll(frames=2, resolution=300, infrared=True,
+                               meter=METER_FIXED,
+                               exposure_scale=[7.0, 1.0, 1.0]))
+    assert {op for op, _ in device.sent} <= {protocol.SCSI_READ_GAIN_OFFSET}
+
+
+#: The sha256 (first 16 hex digits) of every command and payload a three-frame
+#: roll on `DeviceAtCommands` sends, taken from the code at revision 16, before
+#: `fixed` existed. (film, infrared, meter) -> digest.
+UNCHANGED_COMMANDS = {
+    ("negative", True, "each"): "c54ffed78758897e",
+    ("negative", True, "once"): "1913fa55387621c3",
+    ("negative", True, "none"): "0474afb29a9bdf03",
+    ("positive", True, "each"): "e89ec645017eb30d",
+    ("positive", True, "once"): "848b665108aef4f8",
+    ("positive", True, "none"): "410328cdbe9b63ec",
+    ("negative", False, "each"): "6694d3b8ec74a048",
+    ("negative", False, "once"): "52717798f2f88323",
+    ("negative", False, "none"): "a737540a1a071706",
+}
+
+
+@pytest.mark.parametrize("film, infrared", [("negative", True),
+                                             ("positive", True),
+                                             ("negative", False)])
+@pytest.mark.parametrize("meter", [METER_EACH, METER_ONCE, METER_NONE])
+def test_every_other_meter_sends_the_commands_it_always_did(
+        monkeypatch, meter, film, infrared):
+    """Pinned against the commands of the code before `fixed` existed
+    (revision 16), recorded on this same device double: three frames of each
+    metering, on a negative and a slide with a colour pass, every command
+    and payload in order."""
+    import hashlib
+
+    _s, device, _out = _roll_on_device(
+        monkeypatch, meter=meter, frames=3, film=film, infrared=infrared,
+        colour_pass=True)
+    digest = hashlib.sha256(json.dumps(
+        [(op, data.hex()) for op, data in device.sent]).encode()
+        ).hexdigest()[:16]
+    assert digest == UNCHANGED_COMMANDS[(film, infrared, meter)]
+
+
+@pytest.mark.parametrize("green, floor_gain", [
+    (0.9, False),     # 5855 counts: blue rejoins green and is above the floor
+    (0.3, True),      # 1952 counts: under it, so held there and the gain lowered
+])
+def test_a_fixed_slide_with_infrared_takes_its_rgb_pass_from_the_decision(
+        monkeypatch, green, floor_gain):
+    """A slide is locked: blue rejoins green's scale for the RGB pass, held at
+    the floor with its gain where it must be. No probe is needed to say so --
+    the fixed record carries `locked`, `base_exposure` and `base_gain`, and
+    no rounds."""
+    from rps7200.direct import BLUE_EXPOSURE_FLOOR, blue_gain_for
+
+    scales = [green, green, 3100 / 6506]
+    decision = dict(FIXED_DECISION, blue_gain=10)
+    _s, _d, out = _roll_on_device(
+        monkeypatch, meter=METER_FIXED, frames=1, film="positive",
+        infrared=True, colour_pass=True, exposure_scale=scales,
+        exposure_decision=decision)
+    frame = out[0]
+    base = DeviceAtCommands.EXPOSURE
+    # The RGBI pass: as decided.
+    assert frame.meta["exposure"][:3] == [round(base[0] * green),
+                                          round(base[1] * green), 3100]
+    assert frame.meta["gain"][2] == 10
+    assert frame.meta["metering"]["locked"] is True
+    assert frame.meta["exposure_metered"] is False
+    # The RGB pass beside it.
+    colour = frame.colour
+    assert colour is not None
+    assert colour.meta["exposure"][:2] == [round(base[0] * green),
+                                           round(base[1] * green)]
+    record = colour.meta["metering"]
+    assert record["method"] == "fixed" and record["infrared"] is False
+    assert record["colour_pass"]["predicted"] is None, "no probe to predict from"
+    assert colour.meta["exposure_metered"] is False
+    if floor_gain:
+        want, _ = blue_gain_for(base[2] * green / BLUE_EXPOSURE_FLOOR, 21)
+        assert colour.meta["exposure"][2] == BLUE_EXPOSURE_FLOOR
+        assert colour.meta["gain"][2] == want < 21
+        assert record["blue_gain"] == want
+    else:
+        assert colour.meta["exposure"][2] == round(base[2] * green)
+        assert colour.meta["gain"][2] == 21, "the RGBI pass's gain stayed behind"
+        assert record["blue_gain"] is None
+
+
+def test_two_fixed_rolls_at_different_exposures_are_not_the_same_scan(
+        monkeypatch):
+    """`library.signature` leaves a *metered* exposure out, as an outcome, and
+    keeps a *commanded* one, as the request. A fixed roll's is the request:
+    filed as metered, two rolls at different exposures would read as one scan
+    and `duplicates --delete` would keep one."""
+    from rps7200 import library
+    from rps7200.direct import exposure_was_metered
+
+    def signature_of(scales, meter=METER_FIXED, **kw):
+        _s, _d, out = _roll_on_device(monkeypatch, meter=meter, frames=1,
+                                      exposure_scale=scales, **kw)
+        return library.signature({"scan": out[0].meta, "film": {}})
+
+    here = signature_of([1.5, 2.0, 1.0])
+    assert signature_of([1.5, 2.0, 1.0]) == here
+    assert signature_of([1.5, 2.0, 1.2]) != here
+    assert signature_of([1.6, 2.0, 1.0]) != here
+    assert exposure_was_metered(False, {"method": "fixed"}) is False
+    assert exposure_was_metered(False, {"rounds": []}) is True
+    assert exposure_was_metered(True, None) is True
+    assert exposure_was_metered(False, None) is False
+
+
+def test_a_fixed_roll_never_reads_or_sets_the_last_metering(monkeypatch):
+    """A stale record from an earlier metered pass must not be filed as this
+    roll's decision."""
+    from conftest import scanner_at_commands
+
+    scanner, _device = scanner_at_commands(monkeypatch)
+    scanner.last_metering = {"stale": True, "blue_gain": 1}
+    out = list(scanner.scan_roll(
+        frames=1, resolution=300, infrared=True, meter=METER_FIXED,
+        shading=False, keep_raw=False, exposure_scale=[1.0, 1.0, 1.0]))
+    assert out[0].meta["metering"]["method"] == "fixed"
+    assert "stale" not in out[0].meta["metering"]
+    assert out[0].meta["gain"][2] == 21, "the stale record's gain was written"
+    assert scanner.last_metering == {"stale": True, "blue_gain": 1}

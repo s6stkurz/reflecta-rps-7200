@@ -12,6 +12,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+# 17: a roll can be scanned at one exposure chosen on the contact sheet
+#    (meter `fixed`, `METER_FIXED`): it sends no metering probe passes, and
+#    writes the exposure and, where blue's wanted less than the scanner's
+#    shortest, blue's lowered gain as decided -- every frame of the roll the
+#    same, from `Roll.exposure_scale`. Rolls metered `each`, `once` or `none`
+#    send exactly what they did. (The contact sheet's own look prescan, a
+#    16-bit pass at the exposure it shows, belongs to this revision too.)
 # 16: which sub-frame and whole-frame SLIDEs follow, on six counts decided
 #    by Stefan on 2026-10-13. No payload changes.
 #    - A roll's aim budget is the strip's net signed displacement, 113.5
@@ -152,7 +159,7 @@ from dataclasses import dataclass
 # 3: every infrared scan now sets the fast-infrared quality bit by
 #    default, so the MODE SELECT payload an ordinary pass sends has
 #    moved. See docs/fast-infrared-plan.md.
-PROTOCOL_REVISION = 16
+PROTOCOL_REVISION = 17
 
 # SCSI opcodes
 SCSI_TEST_UNIT_READY = 0x00
@@ -266,7 +273,16 @@ def film_process(film: str | None) -> str:
 METER_EACH = "each"
 METER_ONCE = "once"
 METER_NONE = "none"
+#: The window's meter box and `tools/scan_roll.py`'s own flag offer these
+#: three and no more.
 METER_MODES = (METER_EACH, METER_ONCE, METER_NONE)
+#: The roll is scanned at the exposure the contact sheet decided, the same for
+#: every frame: no metering probes, the scales and blue's gain written as
+#: given (`DirectScanner.scan_roll`'s ``exposure_scale``). Kept out of
+#: `METER_MODES`: it needs the sheet's sliders, or `scan_roll`'s
+#: ``--exposure-scale``, and has no meaning without them.
+METER_FIXED = "fixed"
+ROLL_METER_MODES = METER_MODES + (METER_FIXED,)
 
 
 def locks_white_balance(film: str) -> bool:

@@ -3393,3 +3393,64 @@ def test_the_demos_metering_backs_off_a_stored_channel_that_is_clipped(
     assert len(record["rounds"]) <= 3
     red = _levels_of(image)[0]
     assert red <= EXPOSURE_TARGET + OVER_TARGET_TOLERANCE, red
+
+
+# --- the contact sheet's one exposure: meter "fixed" --------------------------
+
+
+def test_a_fixed_record_is_not_metered_but_is_metering_s_own_flow_for_blue(
+        tmp_path):
+    """`exposure_metered` is False for the sheet's decision, as the driver's
+    is (`exposure_was_metered`), and its blue is still taken as an RGB read
+    -- the record carries the RGBI headroom, as a metered one does -- so a
+    stored RGB picture scanned RGBI lands where the sheet's levels say."""
+    from rps7200.direct import blue_rgbi_headroom
+
+    headroom = blue_rgbi_headroom("negative")
+    fixed = {"method": "fixed", "infrared": True, "blue_gain": None,
+             "blue_headroom": headroom}
+    raw_f, _i, meta_f, *_ = _exposed_pass(
+        tmp_path / "fixed", 1.0, 3, True, metering=fixed)
+    raw_m, _i, meta_m, *_ = _exposed_pass(
+        tmp_path / "metered", 1.0, 3, True, metering=_metered_for(True, headroom))
+    assert meta_f["exposure_metered"] is False
+    assert meta_m["exposure_metered"] is True
+    assert np.array_equal(raw_f, raw_m), "the same picture"
+    assert meta_f["demo_fit"]["exposure"]["blue_rgbi_headroom"] == headroom
+    assert meta_f["metering"]["method"] == "fixed"
+    assert meta_f["metering"]["simulated"] is True
+
+
+def test_a_demo_roll_scanned_at_the_sheets_exposure_through_the_session(
+        tmp_path):
+    """The real session and the driver's own roll loop, with the demo where
+    the scanner stands: no metering probe, the exposure and blue's gain as
+    decided, and the decision in the roll's record and each frame's."""
+    from rps7200.direct import DirectScanner
+    from rps7200.session import Roll
+
+    decided = {"rule": "mid-grey", "overall": 0.0, "channels": [0, 0, 0],
+               "blue_gain": 10, "blue_gain_short": None,
+               "limited": ["", "", "floor"]}
+    scales = (1.5, 2.0, 3100 / 6506)
+    manifest = _through_the_session(tmp_path, Roll(
+        frames=2, start_at=1, resolution=300, infrared=False, meter="fixed",
+        exposure_scale=scales, exposure=decided, name="fixed"))
+    assert manifest["settings"]["meter"] == "fixed"
+    assert manifest["settings"]["exposure_scale"] == list(scales)
+    assert manifest["settings"]["exposure"] == decided
+    base = DirectScanner.BASE_EXPOSURE
+    for frame in manifest["frames"]:
+        assert frame["exposure"][:3] == [round(base[0] * 1.5),
+                                         round(base[1] * 2.0), 3100]
+        assert frame["gain"][2] == 10
+    entries = [r for r in library.entries(tmp_path / "lib")
+               if "prescan" not in r["tags"]]
+    assert len(entries) == 2
+    for record in entries:
+        assert record["scan"]["exposure_metered"] is False
+        assert record["metering"]["method"] == "fixed"
+        assert record["metering"]["decided"]["rule"] == "mid-grey"
+    probes = [r for r in library.entries(tmp_path / "lib")
+              if "probe" in r["tags"]]
+    assert probes == [], "a fixed roll meters nothing"

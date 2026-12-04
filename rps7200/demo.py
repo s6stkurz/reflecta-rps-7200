@@ -70,6 +70,7 @@ from .direct import (
     DirectScanner,
     blue_gain_response,
     blue_rgbi_headroom,
+    exposure_was_metered,
     supports_infrared,
 )
 from .direction import encode_index
@@ -934,7 +935,7 @@ class DemoScanner:
                                        film, planes, source))
         meta.update(self._settings_meta(
                         exposure_scale,
-                        metered=auto_exposure or metering is not None,
+                        metered=exposure_was_metered(auto_exposure, metering),
                         fast=fast, settings=settings),
                     resolution_dpi=resolution, film=film, depth=bits,
                     frame=list(frame), started_utc=started_utc,
@@ -1199,6 +1200,9 @@ class DemoScanner:
                            / blue_gain_response(base.gain[2]))
             factors[2] *= gain_factor
         planes = np.shape(source["pixels"])[2] if np.ndim(source["pixels"]) > 2 else 1
+        # A fixed record (the contact sheet's) is metering's own flow too: it
+        # is not counted *metered* (`exposure_was_metered`), but its blue is
+        # the RGBI blue metering would have aimed, and `blue_headroom` says so.
         metered = metering is not None or self._metering is not None
         headroom = float((metering or {}).get("blue_headroom")
                          or blue_rgbi_headroom(film))

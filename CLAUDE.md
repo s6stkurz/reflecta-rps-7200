@@ -1003,8 +1003,11 @@ It needs a power cycle afterwards, so avoid these:
   only re-exports it -- when the commands sent to the device change,
   including an edge-reader change that alters which SLIDEs an aiming walk
   sends (or a roll held to the positions it proposes) — not for other
-  host-side work, which is re-runnable from raw bytes. It is 16 as of
-  2026-10-13: a roll's aim budget is net and signed and counts on from its
+  host-side work, which is re-runnable from raw bytes. It is 17 as of
+  2026-12-04: a roll can be scanned at one exposure chosen on the contact
+  sheet (meter `fixed`), which sends no metering probes and writes the
+  exposure and blue's gain as decided; the others send what they did. 16
+  (2026-10-13): a roll's aim budget is net and signed and counts on from its
   walk's aims, a sub-frame move goes one frame at most, an aiming walk does
   not move on a doubted reading, `scan_roll --approved` holds unreviewed
   proposals at 0 unless `--trust-unconfirmed`, and a blank place is skipped

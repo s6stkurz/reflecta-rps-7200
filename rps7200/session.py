@@ -34,6 +34,7 @@ Cancelling is two different things and they are not interchangeable:
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -58,8 +59,9 @@ from .awake import KeepAwake
 from .console import DeferredInterrupt
 from .direct import (
     METER_EACH,
-    METER_MODES,
+    METER_FIXED,
     METER_ONCE,
+    ROLL_METER_MODES,
     ColourPass,
     DirectScanner,
     library_named,
@@ -3405,6 +3407,63 @@ def approved_legacy(walk: dict, progress: dict) -> int:
     return shift if decided is None else decided
 
 
+#: The keys of the ``exposure`` block the contact sheet writes into
+#: `approved.json` when a roll is to be scanned at one exposure -- the roll's
+#: own settings (`Roll.exposure_scale`, `Roll.exposure`) as they were decided,
+#: for `tools/scan_roll.py --approved` to replay. ``meter`` is ``"fixed"``;
+#: ``scales`` the R, G, B scales as sent; ``blue_gain`` and ``blue_gain_short``
+#: as `rps7200.contact.Exposure` has them (None where blue's exposure
+#: reaches); ``rule``, ``overall`` and ``channels`` how the sliders got there;
+#: ``film`` and ``infrared`` what it was decided for.
+APPROVED_EXPOSURE_KEYS = ("meter", "scales", "blue_gain", "blue_gain_short",
+                          "rule", "overall", "channels", "film", "infrared")
+
+
+def read_approved_exposure(path, say=None) -> dict | None:
+    """The ``exposure`` block of an `approved.json` (`APPROVED_EXPOSURE_KEYS`),
+    or None where the file has none or is not there.
+
+    ``path`` is the file or its roll folder, as `read_approved` has it. A
+    block that is there and cannot be used -- not ``"fixed"``, scales that
+    are not three positive finite numbers, a channel list that is not three
+    -- raises ValueError naming the file and what is wrong, so a replay is
+    refused in words before a device opens rather than scanned at a guess.
+    A file that cannot be read at all is `read_manifest`'s ValueError.
+    """
+    path = Path(path)
+    if path.is_dir():
+        path = path / "approved.json"
+    if not path.is_file():
+        return None
+    block = read_manifest(path, say=say).get("exposure")
+    if block is None:
+        return None
+
+    def refuse(why: str) -> ValueError:
+        return ValueError(f"{path}: its exposure block {why}")
+
+    if not isinstance(block, dict):
+        raise refuse("is not an object")
+    if block.get("meter") != METER_FIXED:
+        raise refuse(f"says meter {block.get('meter')!r}, not "
+                     f"{METER_FIXED!r}")
+    try:
+        scales = DirectScanner.fixed_scales(METER_FIXED, block.get("scales"))
+    except ValueError as exc:
+        raise refuse(f"has bad scales: {exc}") from exc
+    assert scales is not None            # METER_FIXED never returns None
+    channels = block.get("channels")
+    if channels is not None and (
+            not isinstance(channels, list) or len(channels) != 3):
+        raise refuse(f"has channels {channels!r}, not three numbers")
+    gain = block.get("blue_gain")
+    if gain is not None and (isinstance(gain, bool)
+                             or not isinstance(gain, int) or gain < 1):
+        raise refuse(f"has blue_gain {gain!r}, not a whole number or null")
+    return {**{k: block[k] for k in APPROVED_EXPOSURE_KEYS if k in block},
+            "scales": [float(v) for v in scales]}
+
+
 def read_approved(folder, legacy: int = 0, say=None):
     """A roll's stored decisions: `(offsets, rotations, flips, entries, sources)`.
 
@@ -4922,6 +4981,8 @@ def roll_seconds(count: int, places: int, *, prescan_dpi: int, dpi: int,
               if not dry_run and colour_pass and film is not None
               and DirectScanner.wants_colour_pass(film, infrared) else 0.0)
     metering = 0.0
+    # `fixed` is decided beforehand and sends no probe: it costs what
+    # `none` does.
     if not dry_run and meter == METER_EACH:
         metering = count * METERING_S
     elif not dry_run and meter == METER_ONCE:
@@ -5282,7 +5343,20 @@ class Roll:
     #: a 38-frame infrared roll spending 2.3 hours on the floor and 1.2.
     fast_infrared: bool = True
     film: str = "negative"
+    #: Any of `ROLL_METER_MODES`. ``"fixed"`` -- the contact sheet's one
+    #: exposure for the whole roll -- takes `exposure_scale`, sends no
+    #: metering probe, and is refused without it before the film moves.
     meter: str = METER_EACH
+    #: What a ``fixed`` roll sends, R, G, B, as `rps7200.contact.Exposure.
+    #: scales` holds it (after the timer's ceilings and blue's floor); None
+    #: for every other meter, which refuses scales (`fixed_scales`).
+    exposure_scale: tuple[float, ...] | None = None
+    #: The sheet's account of them -- rule, overall, channels, blue_gain,
+    #: blue_gain_short, limited -- filed with every frame (`metering`) and in
+    #: the roll's settings. Never changed once handed over. (A `Roll` is not
+    #: hashed -- its `notes` are not hashable either -- so a dict is no
+    #: harm here.)
+    exposure: dict[str, Any] | None = None
     #: As on :class:`Scan`.
     mono: bool | None = None
     mono_channel: str = MONO_CHANNEL
@@ -8335,9 +8409,13 @@ class ScanSession:
         # `tools/scan_roll.py` refuses all of these before it opens anything.
         if not job.dry_run and not DirectScanner.correctable_at(job.resolution):
             raise DirectScanner.uncorrectable(job.resolution)
-        if job.meter not in METER_MODES:
+        if job.meter not in ROLL_METER_MODES:
             raise ValueError(f"unknown meter mode {job.meter!r}; expected one "
-                             f"of {METER_MODES}")
+                             f"of {ROLL_METER_MODES}")
+        # The exposure of a fixed roll, with what is refused for certain above
+        # and not at the driver's first frame, which is after the seek has
+        # wound the film. Words; nothing is sent.
+        DirectScanner.fixed_scales(job.meter, job.exposure_scale)
         locks_white_balance(job.film)          # raises for a film it does not know
         if job.infrared and not supports_infrared(job.film):
             raise ValueError(
@@ -8752,6 +8830,10 @@ class ScanSession:
             fast_infrared=job.fast_infrared,
             film=job.film,
             meter=job.meter,
+            # A fixed roll's exposure (`Roll.exposure_scale`); None, and
+            # nothing handed over, for every other meter.
+            exposure_scale=job.exposure_scale,
+            exposure_decision=job.exposure,
             # The film is on this frame now, so the roll counts from it: a
             # frame's index is its transport position, and the number every
             # file and record carries is that plus one.
@@ -9359,6 +9441,12 @@ class ScanSession:
             "fast_infrared": job.fast_infrared,
             "film": job.film,
             "meter": job.meter,
+            # What a fixed roll was asked for, and nothing at all for the
+            # others: every other roll's settings are as they were.
+            **({"exposure_scale": [float(v) for v in job.exposure_scale],
+                "exposure": copy.deepcopy(job.exposure)}
+               if job.meter == METER_FIXED
+               and job.exposure_scale is not None else {}),
             "mono": job.mono,
             "mono_channel": job.mono_channel,
             "prescan_resolution": job.prescan_resolution,

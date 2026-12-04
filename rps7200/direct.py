@@ -16,7 +16,9 @@ traffic, and so never performs that read. This module does the same.
 """
 from __future__ import annotations
 
+import copy
 import json
+import math
 import os
 import functools
 import random
@@ -86,6 +88,7 @@ from .protocol import (
     MAX_BATCH_LINES,
     MEDIA_PRESENT,
     METER_EACH,
+    METER_FIXED,
     METER_MODES,
     METER_NONE,
     METER_ONCE,
@@ -103,6 +106,7 @@ from .protocol import (
     QUALITY_SHARPEN,
     QUALITY_SKIP_SHADING,
     READ_BUDGET_BYTES,
+    ROLL_METER_MODES,
     SCSI_COPY,
     SCSI_INQUIRY,
     SCSI_MODE_SELECT,
@@ -185,6 +189,7 @@ __all__ = [
     "MAX_BATCH_LINES",
     "MEDIA_PRESENT",
     "METER_EACH",
+    "METER_FIXED",
     "METER_MODES",
     "METER_NONE",
     "METER_ONCE",
@@ -202,6 +207,7 @@ __all__ = [
     "QUALITY_SHARPEN",
     "QUALITY_SKIP_SHADING",
     "READ_BUDGET_BYTES",
+    "ROLL_METER_MODES",
     "RollFrame",
     "SCSI_COPY",
     "SCSI_INQUIRY",
@@ -558,6 +564,23 @@ def blue_at_floor(base_exposure: int, scale: float, base_gain: int
     factor = wanted / BLUE_EXPOSURE_FLOOR
     gain, achieved = blue_gain_for(factor, base_gain)
     return BLUE_EXPOSURE_FLOOR / base_exposure, gain, achieved, factor
+
+
+def exposure_was_metered(auto_exposure: bool,
+                         metering: dict[str, Any] | None) -> bool:
+    """Whether a pass's exposure was *metered* -- an outcome -- rather than
+    *asked for*, which is what `scan.exposure_metered` records and
+    `library.signature` reads.
+
+    A pass that metered itself, or one handed a metering record by a roll
+    that metered it. Not one handed a ``fixed`` record: that is the contact
+    sheet's decision, a request like any commanded exposure, and filed as
+    metered `signature` would drop its scale and call two rolls at different
+    exposures the same scan.
+    """
+    if auto_exposure:
+        return True
+    return metering is not None and metering.get("method") != METER_FIXED
 
 
 @dataclass
@@ -4541,6 +4564,107 @@ class DirectScanner:
         return bool(infrared) and film == FILM_POSITIVE
 
     @staticmethod
+    def fixed_scales(meter: str, exposure_scale: Sequence[float] | None
+                     ) -> tuple[float, float, float] | None:
+        """The scales a roll's ``exposure_scale`` names, or None where the
+        roll is not ``fixed`` -- and a ValueError in words where the two do
+        not agree: ``fixed`` with none, three finite positive numbers or
+        not, or scales handed to any other meter, which would be ignored
+        and leave the operator believing the roll ran at them."""
+        if meter != METER_FIXED:
+            if exposure_scale is not None:
+                raise ValueError(
+                    f"an exposure was given but the roll is metered "
+                    f"{meter!r}, and would meter and ignore it; meter "
+                    f"{METER_FIXED!r} scans at it")
+            return None
+        if exposure_scale is None:
+            raise ValueError(
+                f"meter {METER_FIXED!r} scans every frame at an exposure "
+                "chosen beforehand, and none was given: it needs the R, G, B "
+                "scales to send (the contact sheet's, or `--exposure-scale`)")
+        try:
+            values = tuple(float(v) for v in exposure_scale)
+        except (TypeError, ValueError):
+            values = ()
+        if (len(values) != 3
+                or not all(math.isfinite(v) and v > 0 for v in values)):
+            raise ValueError(
+                f"the exposure of a {METER_FIXED!r} roll is three positive "
+                f"numbers, R, G, B; got {exposure_scale!r}")
+        return values        # type: ignore[return-value]
+
+    @staticmethod
+    def fixed_exposure_record(
+        scales: Sequence[float],
+        decision: dict[str, Any] | None,
+        *,
+        film: str,
+        infrared: bool,
+        base_exposure: Sequence[int],
+        base_gain: Sequence[int],
+    ) -> tuple[list[float], dict[str, Any]]:
+        """What a ``fixed`` roll sends and the record every frame is filed
+        with: ``(scales, metering)``.
+
+        ``scales`` are as sent. Where ``decision`` carries a ``blue_gain``
+        key -- the sheet's, None where blue's exposure reaches -- it is
+        written as it stands; where it does not, blue is held at the
+        scanner's shortest exposure and its gain lowered as metering does
+        (:meth:`metering_floor`), which is what a caller handing over scales
+        alone is asking for. A count the 16-bit timer would wrap is refused:
+        the pass would come out darker, not brighter.
+
+        The record has `auto_exposure`'s keys that read the same for a
+        decided exposure -- ``film``, ``locked``, ``infrared``,
+        ``blue_headroom``, ``base_exposure``, ``base_gain``, ``scales``,
+        ``limited``, ``blue_gain``, ``blue_gain_short`` -- so that
+        `pass_settings` writes blue's gain from it and `colour_pass_exposure`
+        sets a slide's RGB pass from it, and none of what only a probe has:
+        no ``rounds``, ``levels``, ``target`` or ``region``. ``method`` says
+        it was decided, and `scan` does not count it metered: its exposure
+        is the request (`library.signature`).
+        """
+        out = [float(v) for v in scales]
+        for c, v in enumerate(out):
+            if c < len(base_exposure) and v * base_exposure[c] > 65535 + 0.5:
+                raise ValueError(
+                    f"{('R', 'G', 'B')[c]} at x{v:g} of {base_exposure[c]} "
+                    f"is {v * base_exposure[c]:.0f} counts, past the 16-bit "
+                    "timer's 65535, where it wraps and the pass comes out "
+                    "darker, not brighter")
+        decision = dict(decision or {})
+        gain = base_gain[2] if len(base_gain) > 2 else BLUE_GAIN_DEVICE
+        if "blue_gain" in decision:
+            blue_gain = decision["blue_gain"]
+            blue_gain_short = decision.get("blue_gain_short")
+            limited = decision.get("limited")
+        else:
+            out, blue_gain, blue_gain_short, _ = DirectScanner.metering_floor(
+                out, base_exposure, gain, target=EXPOSURE_TARGET,
+                infrared=infrared)
+            limited = None
+        if limited is None:
+            limited = ["", "", "floor" if blue_gain is not None else ""]
+        record = {
+            "method": METER_FIXED,
+            "source": "contact sheet",
+            "film": film,
+            "locked": locks_white_balance(film),
+            "infrared": bool(infrared),
+            "blue_headroom": blue_rgbi_headroom(film) if infrared else None,
+            "base_exposure": list(base_exposure),
+            "base_gain": list(base_gain),
+            "scales": [round(v, 4) for v in out],
+            "limited": list(limited),
+            "blue_gain": blue_gain,
+            "blue_gain_short": blue_gain_short,
+            "decided": {k: decision[k] for k in ("rule", "overall", "channels")
+                        if k in decision},
+        }
+        return out, record
+
+    @staticmethod
     def colour_pass_exposure(
         exposure_scale: float | Sequence[float],
         metering: dict[str, Any] | None,
@@ -5600,7 +5724,7 @@ class DirectScanner:
             # it is the request, and it is the only thing distinguishing the
             # members of a bracket, which are otherwise the same frame at the
             # same dpi, depth and channel count.
-            "exposure_metered": bool(auto_exposure) or metering is not None,
+            "exposure_metered": exposure_was_metered(auto_exposure, metering),
             # Recorded on every pass, not only the ones that set it. A ladder
             # is six passes of one frame differing in nothing else, so an
             # entry that does not say which side it came from is not evidence.
@@ -6484,6 +6608,8 @@ class DirectScanner:
         colour_pass: bool = False,
         aimed_units: float = 0.0,
         take_blank: Iterable[int] = (),
+        exposure_scale: Sequence[float] | None = None,
+        exposure_decision: dict[str, Any] | None = None,
     ) -> Iterator[RollFrame]:
         """Walk a roll or strip, yielding one :class:`RollFrame` per picture.
 
@@ -6558,6 +6684,22 @@ class DirectScanner:
             frame.
         ``"none"``
             scan at whatever the device holds.
+        ``"fixed"``
+            scan every frame at ``exposure_scale``, which the caller decided
+            -- the contact sheet's one exposure for the whole roll. No
+            metering probe is sent, for the roll or for any frame; the
+            scales, and blue's lowered gain where it was decided, are
+            written as given. Refused, before anything moves, without it.
+
+        ``exposure_scale`` is the R, G, B scales a ``"fixed"`` roll sends --
+        what is *sent*, after the timer's ceilings and blue's floor, which
+        is what `rps7200.contact.Exposure.scales` holds -- and is refused
+        with any other meter. ``exposure_decision`` is the sheet's account of
+        them -- ``rule``, ``overall``, ``channels``, ``blue_gain``,
+        ``blue_gain_short``, ``limited`` -- filed with every frame as its
+        ``metering`` (`fixed_exposure_record`). Where it holds no
+        ``blue_gain``, blue's is derived from the scales as metering does
+        (`metering_floor`); where it does, it is written as it stands.
 
         ``only`` is the frame indexes worth scanning, in the same numbering the
         yielded :class:`RollFrame` carries. Everything else is advanced past
@@ -6589,10 +6731,13 @@ class DirectScanner:
         # Where blank places ended the roll, 1-based: the first of two in a
         # row, or a blank whose advance did not move. None otherwise.
         self.roll_strip_end = None
-        if meter not in METER_MODES:
+        if meter not in ROLL_METER_MODES:
             raise ValueError(
-                f"unknown meter mode {meter!r}; expected one of {METER_MODES}"
+                f"unknown meter mode {meter!r}; expected one of "
+                f"{ROLL_METER_MODES}"
             )
+        # Through the class: the demo borrows this loop with itself as `self`.
+        fixed_scales = DirectScanner.fixed_scales(meter, exposure_scale)
         # Up front, not on the first frame: a bad film type raises from inside
         # metering, and a roll would otherwise spend three failures discovering
         # a typo it could have refused in the first second.
@@ -6615,6 +6760,23 @@ class DirectScanner:
 
         scales: float | Sequence[float] = 1.0
         metered = False
+        fixed_record: dict[str, Any] | None = None
+        if fixed_scales is not None:
+            # The exposure the roll was told to use, held against the timer
+            # and with blue's gain worked out, here at the top: a scale the
+            # timer would wrap is refused before the film moves, not on the
+            # first frame's pass. Through the class, as `auto_exposure`'s
+            # helpers are, for a stand-in that borrows this loop.
+            scales, fixed_record = DirectScanner.fixed_exposure_record(
+                fixed_scales, exposure_decision, film=film,
+                infrared=infrared, base_exposure=baseline.exposure,
+                base_gain=baseline.gain)
+            self._log(f"roll exposure fixed at "
+                      f"{[round(v, 3) for v in scales]} for every frame"
+                      + (f", blue's gain {baseline.gain[2]} -> "
+                         f"{fixed_record['blue_gain']}"
+                         if fixed_record["blue_gain"] is not None else "")
+                      + ": no metering")
         failures = 0
         #: Holding stays on until the transport says it should not: the
         #: direction came back inverted, or several frames running moved the
@@ -6887,7 +7049,8 @@ class DirectScanner:
                                     **_prescans_kept(prescan_capture,
                                                      before))
                 else:
-                    if meter != METER_NONE and not (meter == METER_ONCE and metered):
+                    if (meter in (METER_EACH, METER_ONCE)
+                            and not (meter == METER_ONCE and metered)):
                         # `infrared` here says the scan that follows is RGBI;
                         # it does not make the probe infrared. auto_exposure
                         # always probes in RGB. What the flag buys is blue's
@@ -6924,6 +7087,11 @@ class DirectScanner:
                     # once, the roll's first.
                     last = getattr(self, "last_metering", None)
                     decided_by = dict(last) if metered and last else None
+                    if fixed_record is not None:
+                        # The sheet's, the same for every frame and copied
+                        # for each, so no filed record shares a list with
+                        # another's. `last_metering` is neither read nor set.
+                        decided_by = copy.deepcopy(fixed_record)
                     image, meta = self.scan(
                         resolution=resolution,
                         infrared=infrared,

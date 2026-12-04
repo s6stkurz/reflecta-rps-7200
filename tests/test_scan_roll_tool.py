@@ -4956,3 +4956,212 @@ def test_a_strip_walk_added_to_seeds_as_the_session_does(
     seed = session.strip_aimed(_json(strip / "survey.json"), rolled).total
     assert seed == pytest.approx(-15.0)
     assert scanner.asked["aimed_units"] == pytest.approx(seed)
+
+
+# -- a roll scanned at one exposure: --meter fixed ----------------------------
+
+#: The `exposure` block the contact sheet writes into approved.json
+#: (`session.APPROVED_EXPOSURE_KEYS`), as the tool replays it.
+SHEET_EXPOSURE = {"meter": "fixed", "scales": [1.5, 2.0, 0.4765],
+                  "blue_gain": 10, "blue_gain_short": None,
+                  "rule": "mid-grey", "overall": 0.5, "channels": [0, 0, 0],
+                  "film": "negative", "infrared": False}
+
+
+def _decided_walk(tmp_path, monkeypatch, **block):
+    """A walk of two frames at 300 dpi whose approved.json carries the
+    sheet's exposure block, with ``block`` over it."""
+    folder = _walked_at(tmp_path, monkeypatch, 300)
+    _approved_json(folder / "approved.json", [], numbering="strip",
+                   exposure={**SHEET_EXPOSURE, **block})
+    return folder
+
+
+@pytest.mark.parametrize("argv, said", [
+    (["--meter", "fixed"], "--exposure-scale R,G,B"),
+    (["--exposure-scale", "1.5,2,0.5"], "needs --meter fixed"),
+    (["--meter", "each", "--exposure-scale", "1.5,2,0.5"],
+     "needs --meter fixed"),
+    (["--meter", "fixed", "--exposure-scale", "1.5,2"], "three positive"),
+    (["--meter", "fixed", "--exposure-scale", "1.5,0,2"], "three positive"),
+    (["--meter", "fixed", "--exposure-scale", "1.5,x,2"], "three positive"),
+    (["--meter", "fixed", "--exposure-scale", "1.5,nan,2"], "three positive"),
+    # Past the 16-bit timer, where it wraps and the pass comes out darker:
+    # red's base is 9604, so x7 is 67228 counts. Said before the device opens
+    # rather than after the driver has read its gain.
+    (["--meter", "fixed", "--exposure-scale", "7,1,1"], "past the 16-bit"),
+])
+def test_a_fixed_roll_without_its_exposure_is_refused_before_the_device_opens(
+        tmp_path, monkeypatch, capsys, argv, said):
+    opened: list = []
+    with pytest.raises(SystemExit) as refused:
+        run(tmp_path, monkeypatch, "--frames", "1", *argv, opened=opened)
+    assert refused.value.code == 2
+    assert opened == [], "the device was opened before the refusal"
+    assert said in capsys.readouterr().err
+
+
+def test_a_fixed_roll_scans_every_frame_at_the_exposure_it_was_given(
+        tmp_path, monkeypatch):
+    scanner, code = run(tmp_path, monkeypatch, "--meter", "fixed",
+                        "--exposure-scale", "1.5, 2.0 0.4765", "--frames", "2")
+    assert code == 0
+    assert scanner.asked["meter"] == "fixed"
+    assert scanner.asked["exposure_scale"] == (1.5, 2.0, 0.4765)
+    assert scanner.asked["exposure_decision"] is None
+    settings = json.loads((tmp_path / "roll" / "roll.json").read_text(
+        encoding="utf-8"))["settings"]
+    assert settings["meter"] == "fixed"
+    assert settings["exposure_scale"] == [1.5, 2.0, 0.4765]
+    assert settings["exposure"] is None
+
+
+@pytest.mark.parametrize("meter", ["each", "once", "none"])
+def test_the_other_meters_hand_the_driver_no_exposure(
+        tmp_path, monkeypatch, meter):
+    scanner, code = run(tmp_path, monkeypatch, "--meter", meter,
+                        "--frames", "1")
+    assert code == 0
+    assert scanner.asked["meter"] == meter
+    assert scanner.asked["exposure_scale"] is None
+    assert scanner.asked["exposure_decision"] is None
+    settings = json.loads((tmp_path / "roll" / "roll.json").read_text(
+        encoding="utf-8"))["settings"]
+    assert "exposure_scale" not in settings and "exposure" not in settings
+
+
+def test_approved_replays_the_exposure_its_sheet_decided(
+        tmp_path, monkeypatch, capsys):
+    folder = _decided_walk(tmp_path, monkeypatch)
+    scanner, code = run(tmp_path, monkeypatch, "--approved", str(folder),
+                        "--frames", "2")
+    assert code == 0
+    assert scanner.asked["meter"] == "fixed"
+    assert scanner.asked["exposure_scale"] == (1.5, 2.0, 0.4765)
+    assert scanner.asked["exposure_decision"] == SHEET_EXPOSURE
+    out = capsys.readouterr().out
+    assert "scanning every frame at the exposure" in out
+    assert "mid-grey" in out and "blue's gain lowered to 10" in out
+    assert "no metering" in out
+    settings = json.loads((tmp_path / "roll" / "roll.json").read_text(
+        encoding="utf-8"))["settings"]
+    assert settings["meter"] == "fixed"
+    assert settings["exposure"] == SHEET_EXPOSURE
+
+
+def test_a_walk_with_no_exposure_block_is_metered_as_it_always_was(
+        tmp_path, monkeypatch):
+    folder = _walked_at(tmp_path, monkeypatch, 300)
+    _approved_json(folder / "approved.json", [], numbering="strip")
+    scanner, code = run(tmp_path, monkeypatch, "--approved", str(folder),
+                        "--frames", "2")
+    assert code == 0
+    assert scanner.asked["meter"] == "each"
+    assert scanner.asked["exposure_scale"] is None
+
+
+def test_the_flags_win_over_the_walks_exposure_and_say_so(
+        tmp_path, monkeypatch, capsys):
+    folder = _decided_walk(tmp_path, monkeypatch)
+    scanner, code = run(tmp_path, monkeypatch, "--approved", str(folder),
+                        "--meter", "once", "--frames", "2")
+    assert code == 0
+    assert scanner.asked["meter"] == "once"
+    assert scanner.asked["exposure_scale"] is None
+    out = capsys.readouterr().out
+    assert "decided a fixed exposure, and --meter once was given" in out
+
+    (tmp_path / "again").mkdir()
+    scanner, code = run(tmp_path / "again", monkeypatch, "--approved",
+                        str(folder), "--meter", "fixed", "--exposure-scale",
+                        "1,1,1", "--frames", "2")
+    assert code == 0
+    assert scanner.asked["exposure_scale"] == (1.0, 1.0, 1.0)
+    assert scanner.asked["exposure_decision"] is None, "the sheet's, unused"
+    assert "is not used" in capsys.readouterr().out
+
+
+def test_meter_fixed_alone_takes_the_walks_exposure(tmp_path, monkeypatch):
+    folder = _decided_walk(tmp_path, monkeypatch)
+    scanner, code = run(tmp_path, monkeypatch, "--approved", str(folder),
+                        "--meter", "fixed", "--frames", "2")
+    assert code == 0
+    assert scanner.asked["exposure_scale"] == (1.5, 2.0, 0.4765)
+    assert scanner.asked["exposure_decision"] == SHEET_EXPOSURE
+
+
+@pytest.mark.parametrize("block, argv, said", [
+    ({"film": "positive"}, [], "decided its exposure for film positive"),
+    ({"infrared": True}, [], "for infrared with infrared"),
+    ({"scales": [1.0, 2.0]}, [], "three positive numbers"),
+    ({"meter": "each"}, [], "not 'fixed'"),
+])
+def test_an_exposure_that_cannot_be_replayed_is_refused_before_opening(
+        tmp_path, monkeypatch, capsys, block, argv, said):
+    folder = _decided_walk(tmp_path, monkeypatch, **block)
+    opened: list = []
+    with pytest.raises(SystemExit) as refused:
+        run(tmp_path, monkeypatch, "--approved", str(folder), "--frames", "1",
+            *argv, opened=opened)
+    assert refused.value.code == 2
+    assert opened == [], "the device was opened before the refusal"
+    err = capsys.readouterr().err
+    assert said in err or said.replace("for infrared with infrared",
+                                       "decided its exposure for infrared") in err
+
+
+def test_a_bad_exposure_block_is_only_a_warning_where_the_flags_decide(
+        tmp_path, monkeypatch, capsys):
+    folder = _decided_walk(tmp_path, monkeypatch, scales=[1.0])
+    scanner, code = run(tmp_path, monkeypatch, "--approved", str(folder),
+                        "--meter", "none", "--frames", "1")
+    assert code == 0 and scanner.asked["meter"] == "none"
+    assert "three positive numbers" in capsys.readouterr().err
+
+
+def test_a_fixed_roll_is_costed_as_one_that_meters_nothing(capsys):
+    """The estimate has no metering time, and the three that meter are
+    pinned above, unchanged: this is the fourth."""
+    def estimate(*argv):
+        args = scan_roll.build_parser().parse_args(
+            ["--film", "positive", "--ir", "--dpi", "1800", "--frames", "6",
+             "--start-at", "2", "--no-shading", "--prescan-dpi", "300", *argv])
+        slow = scan_roll.say_roll_estimate(args)
+        return slow, capsys.readouterr()
+
+    assert estimate("--meter", "fixed", "--exposure-scale", "1,1,1") == (
+        estimate("--meter", "none"))
+    assert estimate("--meter", "each")[0] > estimate("--meter", "none")[0]
+
+
+def test_meter_fixed_with_a_walk_that_decided_nothing_is_refused_before_opening(
+        tmp_path, monkeypatch, capsys):
+    folder = _walked_at(tmp_path, monkeypatch, 300)
+    _approved_json(folder / "approved.json", [], numbering="strip")
+    opened: list = []
+    with pytest.raises(SystemExit) as refused:
+        run(tmp_path, monkeypatch, "--approved", str(folder), "--meter",
+            "fixed", "--frames", "1", opened=opened)
+    assert refused.value.code == 2 and opened == []
+    err = capsys.readouterr().err
+    assert "--exposure-scale R,G,B" in err and "approved.json" in err
+
+
+def test_the_exposure_block_is_read_and_checked_as_the_sheet_writes_it(
+        tmp_path):
+    from rps7200.session import read_approved_exposure
+
+    assert read_approved_exposure(tmp_path) is None, "no file"
+    path = _approved_json(tmp_path / "approved.json", [])
+    assert read_approved_exposure(path) is None, "no block"
+    _approved_json(path, [], exposure=SHEET_EXPOSURE)
+    assert read_approved_exposure(tmp_path) == SHEET_EXPOSURE, "folder or file"
+    assert read_approved_exposure(path) == SHEET_EXPOSURE
+    for bad in ({"meter": "each"}, {"scales": [1, 2]}, {"scales": [1, 0, 1]},
+                {"channels": [0, 0]}, {"blue_gain": 0}, {"blue_gain": 2.5}):
+        _approved_json(path, [], exposure={**SHEET_EXPOSURE, **bad})
+        with pytest.raises(ValueError, match="exposure block"):
+            read_approved_exposure(path)
+    _approved_json(path, [], exposure=[1, 2, 3])
+    with pytest.raises(ValueError, match="not an object"):
+        read_approved_exposure(path)
