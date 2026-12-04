@@ -66,6 +66,7 @@ import numpy as np
 from . import hostload, library, storage, tiff
 from .direct import (
     BLUE_EXPOSURE_FLOOR,
+    METER_FIXED,
     SHADING_SKIPPED_EXPLICIT,
     DirectScanner,
     blue_gain_response,
@@ -1233,8 +1234,23 @@ class DemoScanner:
                          or blue_rgbi_headroom(film))
         rgbi_factor = 1.0
         if metered and source.get("entry") is not None:
-            rgbi_factor = ((headroom if channels > 3 else 1.0)
-                           / (headroom if planes > 3 else 1.0))
+            # What the stored blue is the read of. A probe's or a metered
+            # pass's: the stored picture's own -- an RGBI entry's blue is an
+            # RGBI blue, and an RGB pass sees it that much dimmer. The sheet's
+            # decided exposure (`METER_FIXED`) is not metering's flow but the
+            # sheet's: it was decided from the walk's prescan, which is the
+            # stored picture's planes *as they are* (bit for bit, an RGBI
+            # entry's included), and `contact` predicts the scan from that
+            # prescan as an RGB read -- its blue times the headroom is the
+            # RGBI scan's. So under it the stored blue is the RGB read the
+            # sheet took it for, whatever planes it came from, and an RGB
+            # pass (the look, an RGB roll) keeps it where an RGBI pass
+            # takes the headroom on it. Divided as a probe's, the look came
+            # back ~5x dimmer than the sheet said, no clipping where it had
+            # predicted 3-44% (tour, 2026-12-04).
+            read_in = 1.0 if (metering or {}).get("method") == METER_FIXED else (
+                headroom if planes > 3 else 1.0)
+            rgbi_factor = (headroom if channels > 3 else 1.0) / read_in
             factors[2] *= rgbi_factor
         factors = factors[:channels]
         return {

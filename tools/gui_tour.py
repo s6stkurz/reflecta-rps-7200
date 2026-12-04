@@ -1768,8 +1768,11 @@ class Tour:
             if verdict is None:
                 continue
             if channel is None:
-                if (verdict.over if kind == "over"
-                        else verdict.under and not verdict.over):
+                # By the reasons, as a named channel is: a frame can be thin
+                # in red and green and over in a blue held at its floor,
+                # and it is thin all the same.
+                if any(r.startswith("clips:" if kind == "over" else "thin:")
+                       for r in verdict.reasons):
                     found.append(n)
             elif any((r.startswith("clips:") and r.endswith(f"of {channel}"))
                      if kind == "over"
@@ -1967,8 +1970,25 @@ class Tour:
                 round(v, 4) for v in scales[rule]]
             if rule == "none clip":
                 over = self._marks(replay, "over")
+                # By its definition no frame is over -- except in a channel
+                # the exposure cannot lower: blue held at the scanner's
+                # shortest exposure (its floor, gain at its least) is over
+                # target on a frame bright enough, and the sheet's caption
+                # says so. Only that is excused, and said.
+                free = [c for c in range(3)
+                        if sheet.exposure.limited[c] != "floor"]
+                unheld = [n for n in over if any(
+                    replay.cells[n].verdict.clipped[c] > contact.OVER_CLIPPED
+                    for c in free)]
+                held = sorted(set(over) - set(unheld))
                 self.check(name, "none clip: no frame is over, by its "
-                           "definition", not over, f"over: {over}")
+                           "definition",
+                           "fail" if unheld else "warn" if held else "pass",
+                           f"over: {unheld}" if unheld else
+                           f"frames {held} clip only in a channel held at "
+                           "its floor (blue's shortest exposure and lowest "
+                           "gain), which no exposure on the sheet can lower"
+                           if held else "none over")
         if len(scales) == len(contact.RULES):
             median, clip = scales["median"], scales["none clip"]
             self.check(name, "none clip never takes more exposure than the "

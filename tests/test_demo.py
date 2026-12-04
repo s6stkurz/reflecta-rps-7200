@@ -1933,7 +1933,7 @@ def test_another_librarys_likenesses_are_kept(tmp_path):
 
 
 def calibrated_entry(root, lines=8, width=12, channels=3, dpi=900,
-                     prescan=None, seed=5):
+                     prescan=None, seed=5, high=60000):
     """An entry as the scanner files one: raw pixels, their bytes, and the
     reference and mask that correct them.
 
@@ -1945,7 +1945,8 @@ def calibrated_entry(root, lines=8, width=12, channels=3, dpi=900,
     from rps7200.shading import MASK_USED, ShadingReference
 
     rng = np.random.default_rng(seed)
-    image = rng.integers(2000, 60000, (lines, width, channels), dtype=np.uint16)
+    image = rng.integers(2000, high, (lines, width, channels),
+                         dtype=np.uint16)
     ccd = 2 * width + 4
     mask = bytearray([0x70]) * ccd
     for j in range(width):
@@ -3512,3 +3513,83 @@ def test_a_look_prescan_is_exposed_by_what_it_is_sent_and_is_16_bit(tmp_path):
     # the sensor is linear about its dark level: more exposure, more signal
     assert brighter.mean() > base.mean() * 1.2
     assert brighter.mean() < base.mean() * 1.8
+
+
+@pytest.mark.parametrize("infrared", [True, False])
+@pytest.mark.parametrize("sliders", [
+    {}, {"overall": 1.0}, {"overall": -1.0}, {"channels": (0.5, 0.25, 0.5)}])
+def test_the_sheets_prediction_and_the_look_agree_for_a_stored_rgbi_frame(
+        tmp_path, infrared, sliders):
+    """The demo feeds the sheet's walk prescan a stored RGBI entry's own RGB
+    planes, whose blue is already the RGBI blue -- ~5x a real RGB prescan's,
+    and bit for bit what is stored. The sheet decides its exposure from that
+    prescan and predicts the scan; the look is sent that exposure and
+    measures the picture. They have to say the same thing, however the demo
+    treats the stored blue: a look that took it as an RGB read (divided by the
+    headroom, as a metering probe does) found blue ~5x lower than predicted,
+    no clipping where 3-44% had been predicted (tour 2026-12-04).
+
+    Real-device behaviour is the sheet's -- an RGB prescan's blue times the
+    headroom is the RGBI scan's -- and is not touched: this only checks that
+    the stand-in's two answers agree, and that the scan it then sends comes
+    back where both said."""
+    from rps7200 import contact
+    from rps7200.direct import DirectScanner
+    from rps7200.protocol import DEPTH_16
+
+    # Raw reads under the reference, so the corrected picture holds below the
+    # rail at the base exposure, as a real one does.
+    calibrated_entry(tmp_path, lines=120, width=160, channels=4, dpi=300,
+                     high=22000)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    film = "negative"
+    walk, _ = s.prescan(resolution=300, film=film)
+    stats = contact.frame_stats(walk)
+    default = contact.default_scales([stats], film, infrared)
+    exposure = contact.scan_scales(default, contact.Common(**sliders), film,
+                                   infrared)
+    verdict = contact.judge(stats, exposure)
+
+    look = contact.look_scales(exposure)
+    base = s.get_gain_offset()
+    scales, record = DirectScanner.fixed_exposure_record(
+        look.scales, {"blue_gain": look.blue_gain, "limited": ["", "", ""]},
+        film=film, infrared=False, base_exposure=base.exposure,
+        base_gain=base.gain)
+    seen, _ = s.prescan(resolution=300, film=film, exposure_scale=tuple(scales),
+                        depth=DEPTH_16, metering=record)
+    measured = contact.frame_stats(seen, look.taken)
+    for c in range(3):
+        if look.capped[c]:
+            continue                          # the look could not reach it
+        if verdict.clipped[c] > 0.01:
+            # past the rail the level says no more than that it got there:
+            # the look reaches it too, where blue came back at 0.15-0.36
+            # against a predicted rail.
+            assert measured.level(c, 1.0) >= 0.97, c
+        else:
+            assert measured.level(c, 1.0) == pytest.approx(
+                verdict.levels[c], rel=0.05, abs=0.02), c
+
+    # And the scan the sheet then commissions: the same exposure, as the
+    # roll sends it -- infrared as the roll scans it -- lands where the sheet
+    # said, so that what the sheet shows is what the operator is handed.
+    scan_scales, scan_record = DirectScanner.fixed_exposure_record(
+        exposure.scales, {"blue_gain": exposure.blue_gain,
+                          "limited": list(exposure.limited)},
+        film=film, infrared=infrared, base_exposure=base.exposure,
+        base_gain=base.gain)
+    image, _meta = s.scan(resolution=300, infrared=infrared, film=film,
+                          depth=DEPTH_16, exposure_scale=tuple(scan_scales),
+                          metering=scan_record, shading=True)
+    s.close()
+    taken = contact.frame_stats(np.asarray(image)[..., :3])
+    for c in range(3):
+        if exposure.limited[c] in ("timer", "cap"):
+            continue
+        if verdict.clipped[c] > 0.01:
+            assert taken.level(c, 1.0) >= 0.97, c
+        else:
+            assert taken.level(c, 1.0) == pytest.approx(
+                verdict.levels[c], rel=0.05, abs=0.02), c

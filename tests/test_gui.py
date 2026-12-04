@@ -16242,6 +16242,61 @@ def test_the_marks_are_in_the_captions_words():
     assert gui.marks_said([V(False, False)]) == "none over or thin"
 
 
+def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
+        window, tmp_path, monkeypatch):
+    """The tour of 2026-12-04: with "meter all frames the same" on, the sheet
+    asked 1276x758 in a 980x720 window and the footer -- All, None, Reset
+    positions, Close, "Scan chosen frames" -- was clipped off, and with it off
+    the count's one long line asked 1215 px and clipped the last button. The
+    footer is packed from the bottom, ahead of the body; the count is wrapped;
+    the window grows to what is asked, as far as the screen."""
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
+    top = sheet.top
+    top.deiconify()                      # the window behind it is withdrawn
+
+    def reachable(label):
+        root.update()
+        width, height = top.winfo_width(), top.winfo_height()
+        assert top.winfo_reqwidth() <= width, (
+            f"{label}: asks {top.winfo_reqwidth()} px in a {width} one")
+        # Height: the window manager may hold the window a little under what
+        # is asked (the menu bar and the dock), and the body is what gives
+        # way -- the footer's buttons below are what must not.
+        assert top.winfo_reqheight() <= height + 12, (
+            f"{label}: asks {top.winfo_reqheight()} px in a {height} one")
+        assert sheet.canvas.winfo_height() >= 150, (
+            f"{label}: the frames are shown through a slit")
+        buttons = [w for w in sheet.foot.winfo_children()[1].winfo_children()
+                   if w.winfo_class() == "TButton"]
+        assert [b.cget("text") for b in buttons] == [
+            "All", "None", "Reset positions", "Close", "Scan chosen frames"]
+        for button in buttons:
+            where = (button.cget("text"), label)
+            assert button.winfo_ismapped(), where
+            left = button.winfo_rootx() - top.winfo_rootx()
+            above = button.winfo_rooty() - top.winfo_rooty()
+            assert 0 <= left and left + button.winfo_width() <= width, where
+            assert 0 <= above and above + button.winfo_height() <= height, where
+        # the options sit above the footer, never beneath it
+        options = sheet.l_options.master
+        assert (options.winfo_rooty() + options.winfo_height()
+                <= sheet.foot.winfo_rooty()), label
+
+    assert sheet.common_on is False
+    reachable("off")
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    reachable("on")
+    # the longest count the sheet says: every hold's moves beside the marks
+    sheet.v_count.set("6 of 6 chosen \u00b7 about 20m 33s, up to 5m 42s more "
+                      "if every hold takes its 3 moves \u00b7 6 over, 6 thin")
+    reachable("on, the longest count")
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    reachable("off again")
+    sheet.top.destroy()
+
+
 def test_one_frame_and_no_frame_to_decide_from_do_not_break_the_sheet(
         window, tmp_path, monkeypatch):
     app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=1)

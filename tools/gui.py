@@ -16031,6 +16031,7 @@ class _ContactSheet:
         self.MOUNT_BG = self.top.cget("background")
         self.top.transient(gui.root)
         self.top.geometry(_geometry(980, 720))
+        self._size = (_px(980), _px(720))
         # Its own menu, parented on this window, so closing the sheet takes it
         # with it rather than leaving one attached to the main window.
         self.menu = tk.Menu(self.top, tearoff=0)
@@ -16069,7 +16070,7 @@ class _ContactSheet:
 
         # Canvas-with-a-frame-inside, the same shape as the options column:
         # Tk has no scrollable frame of its own.
-        host = ttk.Frame(outer)
+        host = self._host = ttk.Frame(outer)
         host.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(host, highlightthickness=0, borderwidth=0)
         bar = ttk.Scrollbar(host, orient="vertical", command=self.canvas.yview)
@@ -16089,32 +16090,47 @@ class _ContactSheet:
             self._cell(grid, result, cell // self.COLUMNS,
                        cell % self.COLUMNS, cell)
 
-        self._build_options(outer)
-
-        foot = ttk.Frame(outer)
-        foot.pack(fill="x", pady=(8, 0))
-        ttk.Button(foot, text="All", command=lambda: self._set_all(True)).pack(
-            side="left")
-        ttk.Button(foot, text="None", command=lambda: self._set_all(False)).pack(
-            side="left", padx=4)
+        # The footer is packed from the bottom and ahead of the body, so the
+        # body is what gives way when the window is short: a footer packed
+        # last was clipped off the end instead, with "Scan chosen frames"
+        # beyond the edge (the tour of 2026-12-04, 1276x758 asked in a
+        # 980x720 window). The options are packed the same way above it
+        # (`_build_options`).
+        foot = self.foot = ttk.Frame(outer)
+        foot.pack(side="bottom", fill="x", pady=(8, 0), before=host)
+        # What is chosen and what it costs is a sentence of its own, wrapped:
+        # "6 of 6 chosen · about 20m 33s, up to 5m 42s more if every hold
+        # takes its 3 moves" is ~515 px on one line, which with the buttons
+        # asked for 1215 px in a 980 window and clipped the last of them.
         self.v_count = tk.StringVar()
-        ttk.Label(foot, textvariable=self.v_count, foreground="#777").pack(
-            side="left", padx=10)
-        ttk.Button(foot, text="Reset positions",
+        ttk.Label(foot, textvariable=self.v_count, foreground="#777",
+                  wraplength=940, justify="left").pack(side="top", anchor="w",
+                                                       pady=(0, 4))
+        buttons = ttk.Frame(foot)
+        buttons.pack(side="top", fill="x")
+        ttk.Button(buttons, text="All", command=lambda: self._set_all(True)
+                   ).pack(side="left")
+        ttk.Button(buttons, text="None",
+                   command=lambda: self._set_all(False)).pack(side="left",
+                                                              padx=4)
+        ttk.Button(buttons, text="Reset positions",
                    command=self.reset_all).pack(side="left", padx=(10, 4))
         # The main window's count, repeated here because the sheet usually
         # covers the window that carries it.
         self.v_edges = tk.StringVar(value=edges_label(gui.edge_watch.progress()))
-        ttk.Label(foot, textvariable=self.v_edges, foreground="#777").pack(
+        ttk.Label(buttons, textvariable=self.v_edges, foreground="#777").pack(
             side="left", padx=10)
-        ttk.Button(foot, text="Close", command=self._dismiss).pack(side="right")
+        ttk.Button(buttons, text="Close", command=self._dismiss).pack(
+            side="right")
         # The title bar's X as well: it is the way a window gets closed, and
         # routing only the button through `_dismiss` would keep the decisions
         # for one way out and drop them for the other.
         self.top.protocol("WM_DELETE_WINDOW", self._dismiss)
-        self.b_scan = ttk.Button(foot, text="Scan chosen frames",
+        self.b_scan = ttk.Button(buttons, text="Scan chosen frames",
                                  command=self._scan)
         self.b_scan.pack(side="right", padx=6)
+
+        self._build_options(outer)
 
         # Bound after the cells exist: `_scrolls` walks the children it finds.
         gui._scrolls(self.canvas,
@@ -16126,6 +16142,7 @@ class _ContactSheet:
         if self.common_on:
             self._show_exposure()
         self._changed()
+        self._fit_window()
 
     # -- what the roll will be scanned with --------------------------------
 
@@ -16141,7 +16158,9 @@ class _ContactSheet:
         """
         frame = ttk.Labelframe(parent, text="Scan the chosen frames with",
                                padding=(8, 4))
-        frame.pack(fill="x", pady=(8, 0))
+        # From the bottom, above the footer and ahead of the body: see
+        # `__init__`.
+        frame.pack(side="bottom", fill="x", pady=(8, 0), before=self._host)
 
         top = ttk.Frame(frame)
         top.pack(fill="x")
@@ -16238,10 +16257,12 @@ class _ContactSheet:
         rule.pack(side="left", padx=(4, 12))
         rule.bind("<<ComboboxSelected>>", lambda _e: self._rule_changed())
         self.c_rule = rule
-        ttk.Label(line, foreground="#777", text=(
-            "from the walk's prescans. The pictures show the print, "
-            "inverted for a negative, whatever the main window's invert is "
-            "set to.")).pack(side="left")
+        # Wrapped, so the row asks for ~720 px rather than the ~1000 its
+        # one line did.
+        ttk.Label(line, foreground="#777", wraplength=520, justify="left",
+                  text=("from the walk's prescans. The pictures show the "
+                        "print, inverted for a negative, whatever the main "
+                        "window's invert is set to.")).pack(side="left")
 
         grid = ttk.Frame(panel)
         grid.pack(fill="x", pady=(2, 0))
@@ -16420,6 +16441,34 @@ class _ContactSheet:
         self._slider_moved(redraw=False)
         self.redraw_now()
         self._changed()
+        self._fit_window()
+
+    def _fit_window(self) -> None:
+        """Grow the window to what its parts ask for, never shrink it.
+
+        The footer and the options are packed so they cannot be clipped
+        off the bottom, but the strip of pictures above them is what gives
+        way, and the common-exposure panel is ~230 px of it: a window that
+        stays at 980x720 with the switch on shows the frames through a slit.
+        Capped at the screen, where the body scrolls as it always did."""
+        try:
+            # More than once: a wrapped label asks for a different height
+            # once the width it wraps at is settled.
+            for _ in range(3):
+                self.top.update_idletasks()
+                have_w, have_h = self.top.winfo_width(), self.top.winfo_height()
+                if have_w <= 1 or have_h <= 1:
+                    have_w, have_h = self._size
+                width = min(max(have_w, self.top.winfo_reqwidth()),
+                            self.top.winfo_screenwidth())
+                height = min(max(have_h, self.top.winfo_reqheight()),
+                             self.top.winfo_screenheight())
+                self._size = (width, height)
+                if (width, height) == (have_w, have_h):
+                    break
+                self.top.geometry(f"{width}x{height}")
+        except tk.TclError:
+            pass
 
     def _rule_changed(self) -> None:
         rule = self.v_rule.get()
