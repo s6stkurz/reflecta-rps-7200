@@ -590,7 +590,16 @@ walk exists to remove.
 
 **What is not.** No rung of that ladder clips, so the clipped fraction behind
 the red marks -- and the agreement on over/not-over, which is then trivial --
-is unmeasured. The look walk and a fixed roll have never run on the scanner.
+is unmeasured. The look walk has never run on the scanner.
 The RGBI blue headroom is the film's constant (`blue_rgbi_headroom`), not
 measured per frame. Whether a fixed roll's files invert with one setting
 downstream is Stefan's judgement on the first real roll, by eye.
+
+**Status, 2026-12-05: beta.** A fixed roll has run: one strip of six frames of
+colour negative at 600 dpi, scanned four times (per-frame metering, median,
+mean, none clip). Stefan inverted all four with NegPy and they came out the
+same, or almost, so for how he uses the scans it is neither better nor worse;
+the whole feature is marked beta in the program. What the four also showed --
+blue's RGBI response is not proportional to its exposure, a look can be read on
+a different part of the frame than its walk, a fixed exposure is 31-44% faster --
+is in CLAUDE.md, *Beta*, and what would take the label off is in `TODO.md`.

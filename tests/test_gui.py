@@ -1443,6 +1443,19 @@ def window(tmp_path):
         root.destroy()
 
 
+@pytest.fixture
+def stored_with_raw(tmp_path):
+    """A stored pass with its raw bytes, reference and mask behind it, in the
+    folder the `window` fixture's stand-in draws its pictures from: so a test
+    that asks for it **before** ``window`` -- fixtures are made in the order
+    they are listed, and the stand-in reads its folder as the session opens --
+    has passes with a rail to judge clipping by, which one drawn from a
+    picture kept corrected has not."""
+    from test_demo import calibrated_entry
+
+    return calibrated_entry(tmp_path / "demo-library")[0]
+
+
 def test_the_window_says_when_its_settings_could_not_be_read(window, tmp_path):
     """They were moved aside and the window opened on its defaults with
     nothing on screen to say so."""
@@ -16357,6 +16370,75 @@ def test_a_roll_commissioned_with_the_switch_on_is_fixed_and_says_so(
     assert block["blue_gain"] == expected.blue_gain
 
 
+def test_the_common_exposure_says_it_is_beta_beside_its_switch_and_in_its_panel(
+        window, tmp_path, monkeypatch):
+    """Stefan's call, 2026-12-05: the whole feature is beta, and the window
+    says so -- beside the switch whether it is on or off, and in the panel
+    it opens, with what is known to be rough."""
+    from rps7200 import contact
+
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    assert sheet.common_on is False
+    assert sheet.l_badge.cget("text") == contact.BETA_BADGE == "BETA"
+    assert sheet.l_badge.winfo_manager() == "pack"
+    assert not sheet.p_common.winfo_manager()        # the panel is not open
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    assert sheet.p_common.winfo_manager() == "pack"
+    assert sheet.l_beta.cget("text") == contact.BETA_NOTE
+    assert sheet.l_beta.winfo_manager() == "pack"
+    assert sheet.l_badge.winfo_manager() == "pack"   # still there with it on
+    # What the note has to say, whatever its wording becomes: that it is
+    # beta, how little it was tried, and the two things known to be rough.
+    for words in ("Beta", "one colour-negative strip", "Blue is predicted",
+                  "different part of a frame"):
+        assert words in contact.BETA_NOTE, words
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    assert not sheet.p_common.winfo_manager()
+    assert sheet.l_badge.winfo_manager() == "pack"
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_roll_is_asked_and_logged_as_beta_only_where_it_is_at_the_sheets_exposure(
+        window, tmp_path, monkeypatch, on):
+    from rps7200 import contact
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": on, "rule": "mean"})
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 4))
+    sheet._scan()
+    job, = jobs
+    assert (job.meter == "fixed") is on
+    question, = asked
+    logged = app.log.get("1.0", "end")
+    assert (contact.BETA_ROLL in question) is on
+    assert (contact.BETA_ROLL in logged) is on
+    if not on:
+        # A roll metered as the window says is not marked: nothing about it
+        # is beta.
+        assert "Beta" not in question and "Beta" not in logged
+        assert gui.exposure_note(None) == ""
+
+
+def test_a_roll_at_the_sheets_exposure_is_not_logged_as_beta_when_the_question_is_refused(
+        window, tmp_path, monkeypatch):
+    """The log says what was run: a Cancel runs nothing."""
+    from rps7200 import contact
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    monkeypatch.setattr(gui.messagebox, "askokcancel",
+                        lambda title, text, **k: asked.append(text) or False)
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 4))
+    sheet._scan()
+    assert jobs == [] and contact.BETA_ROLL in asked[0]
+    assert contact.BETA_ROLL not in app.log.get("1.0", "end")
+
+
 def test_a_commission_that_is_not_fixed_takes_the_old_block_out_and_a_merge_keeps_it(
         window, tmp_path, monkeypatch):
     from rps7200.session import read_approved_exposure
@@ -16600,8 +16682,11 @@ def test_a_look_asked_for_is_one_question_and_hands_over_what_the_sheet_decided(
     ask, = asked
     for words in ("2, 4", "16-bit", "Roughly", "Positions stay the "
                   "first walk's", "nothing is written in the strip's folder",
-                  "film must be in the transport"):
+                  "film must be in the transport", contact.BETA_LOOK):
         assert words in ask, words
+    # Beta (Stefan's call, 2026-12-05): said in the log of a look that was
+    # handed over, as it is in the question.
+    assert contact.BETA_LOOK in app.log.get("1.0", "end")
     job, = jobs
     assert isinstance(job, Look)
     assert job.out == str(folder) and job.numbers == (2, 4)
@@ -16741,6 +16826,118 @@ def test_a_look_that_agrees_with_the_walk_changes_no_verdict(
             before[n].levels, abs=0.01), n
 
 
+def _dimmed_look(sheet, number, *, share=0.3, level=0.75, with_rail=True):
+    """A look as the session delivers it for a pass the correction dimmed:
+    its corrected picture sits at ``level`` of full scale -- under what the
+    corrected-picture test calls the rail -- though ``share`` of its blue was
+    read at the sensor's. The rail fractions say so, with the dimming that
+    put it there."""
+    walked = next(r for r in sheet.frames if r.number == number)
+    shape = walked.image.shape
+    result = _look_result(
+        sheet, number, factor=tuple(sheet.exposure.response),
+        image=np.full(shape, int(level * 65535), dtype=np.uint16))
+    rail = np.full(shape, 0.02, dtype=np.float32)
+    rail[:, : int(shape[1] * share), 2] = 1.0
+    if with_rail:
+        result.rail = rail
+        result.headroom_scale = level
+    return result, rail
+
+
+def test_a_look_whose_raw_clipped_draws_its_frame_red_and_says_why(
+        window, tmp_path, monkeypatch):
+    """The sheet called a look "none over" while 57% of its blue was at the
+    sensor's rail: the correction had dimmed the pass, the corrected picture
+    sat at 0.75, and nothing in it reached 0.999. The look carries the rail
+    fractions of its raw, and the frame is judged -- and painted -- by them."""
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    before = dict(sheet.verdicts)
+    assert not sheet.verdicts[2].over
+    shown, _calls = _drawn(sheet, monkeypatch)
+    result, rail = _dimmed_look(sheet, 2)
+    _arrive(app, result)
+    sheet.redraw_now()
+    look = sheet.looks[2]
+    assert look.rail is rail and look.headroom_scale == 0.75
+    verdict = sheet.verdicts[2]
+    assert verdict.over and not before[2].over
+    from rps7200.framing import metering_slice
+
+    # the part of the slice the sensor read at its rail, which is all of it
+    # that clips at the exposure it was taken at
+    held = float(np.mean(rail[metering_slice(result.image)][..., 2] >= 1.0))
+    assert 0.2 < held < 0.35
+    assert verdict.clipped[2] == pytest.approx(held, abs=1e-9)
+    caption = sheet._captions[2].cget("text")
+    assert f"clips: {100 * held:.1f}% of blue" in caption
+    assert "already at the rail where it was read" in caption
+    assert "prescan again" not in caption, "this is the exposure it was read at"
+    assert "corrected picture" not in caption, "its raw is held"
+    # painted red where the sensor clipped, drawn from the pictures' own samples
+    mark = np.array(gui.contact.MARK_RGB, dtype=np.uint8)
+    red = (shown[2] == mark).all(axis=2)
+    _base, cell = sheet._cell_of(next(r for r in sheet.frames
+                                      if r.number == 2))
+    assert cell is not None and cell.source[..., 2].any()
+    assert red[cell.source.any(axis=2)].all(), "every clipped sample is red"
+    assert 0.25 < red.mean() < 0.4
+    for n in (1, 3, 4):
+        assert sheet.verdicts[n] == before[n]
+
+
+def test_a_look_with_no_raw_behind_it_is_judged_on_its_picture_and_says_so(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    # the same dimmed picture, with no rail: what the sheet did before
+    result, _rail = _dimmed_look(sheet, 2, with_rail=False)
+    _arrive(app, result)
+    sheet.redraw_now()
+    assert sheet.looks[2].rail is None and sheet.looks[2].headroom_scale == 1.0
+    assert not sheet.verdicts[2].over, "nothing in it reaches 0.999"
+    # and where the corrected picture does clip, with no raw behind it, the
+    # caption says what it was judged on
+    saturated = np.full(sheet.frames[0].image.shape, 65535, np.uint16)
+    _arrive(app, _look_result(sheet, 3, image=saturated, factor=1.0))
+    sheet.redraw_now()
+    assert sheet.verdicts[3].over
+    caption = sheet._captions[3].cget("text")
+    assert "clipping judged on the corrected picture" in caption
+
+
+def test_a_rail_that_is_not_the_looks_own_shape_is_not_used(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    result, _rail = _dimmed_look(sheet, 2)
+    result.rail = result.rail[:-1]
+    _arrive(app, result)
+    sheet.redraw_now()
+    assert sheet.looks[2].rail is None
+    assert not sheet.verdicts[2].over
+    assert gui.rail_read(result) == (None, 1.0)
+
+
+def test_a_walks_prescan_is_judged_by_its_rail_and_undimmed(
+        window, tmp_path, monkeypatch):
+    """A walked frame with its rail fractions: the stats it is judged on are
+    the sensor's, and its levels have the correction's dimming put back."""
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    result = next(r for r in sheet.frames if r.number == 2)
+    shape = result.image.shape
+    plain = sheet._stats_of(result)
+    assert plain.rail is None and plain.headroom_scale == 1.0
+    result.rail = np.zeros(shape, dtype=np.float32)
+    middle = shape[1] // 2
+    result.rail[:, middle - 10:middle + 10, 0] = 1.0
+    result.headroom_scale = 0.8
+    result.image = result.image.copy()           # a new picture is read again
+    held = sheet._stats_of(result)
+    assert held.rail is not None and held.headroom_scale == 0.8
+    assert held.source_clipped[0] > 0.0
+    assert held.levels[1] == pytest.approx(
+        min(1.0, plain.levels[1] / 0.8), abs=1e-3)
+
+
 def test_a_turned_frame_turns_its_look(window, tmp_path, monkeypatch):
     app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
     _arrive(app, _look_result(sheet, 2))
@@ -16809,7 +17006,7 @@ def test_a_look_handed_over_forgets_where_an_aim_click_measured_from(
 
 
 def test_a_look_through_the_real_session_reaches_the_sheet_and_is_found_again(
-        window, tmp_path, monkeypatch):
+        stored_with_raw, window, tmp_path, monkeypatch):
     """The whole path on the demo stand-in: the window hands a `Look` to a
     real `ScanSession`, its pictures come back as kind "look" to the sheet
     alone, each is filed in the library, nothing is written in the strip's
@@ -16844,6 +17041,8 @@ def test_a_look_through_the_real_session_reaches_the_sheet_and_is_found_again(
                for n, look in sheet.looks.items())
     # a later session: the sheet and the window's own memory gone
     held = {n: look.image.copy() for n, look in sheet.looks.items()}
+    rails = {n: (look.rail, look.headroom_scale)
+             for n, look in sheet.looks.items()}
     app._close_sheet()
     app._looks, app._looks_of = {}, None
     app.open_roll(folder)
@@ -16853,6 +17052,11 @@ def test_a_look_through_the_real_session_reaches_the_sheet_and_is_found_again(
         assert look.taken == sheet.looks[n].taken
         assert look.image.shape == held[n].shape
         assert np.array_equal(look.image, held[n])
+        # where it stood against the sensor's rail is read back from the
+        # entry's own raw, and is what the live look came with
+        assert rails[n][0] is not None and look.rail is not None
+        assert np.array_equal(look.rail, rails[n][0]), n
+        assert look.headroom_scale == pytest.approx(rails[n][1], abs=1e-9)
     # another walk over the same strip: those looks are not this walk's
     survey_json = folder / "survey.json"
     walk = json.loads(survey_json.read_text(encoding="utf-8"))

@@ -70,7 +70,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rps7200 import export, library, locks, session, storage
+from rps7200 import contact, export, library, locks, session, storage
 from rps7200.awake import KeepAwake
 from rps7200.console import DeferredInterrupt, use_utf8_stdout
 from rps7200.direct import (
@@ -281,12 +281,13 @@ def build_parser() -> argparse.ArgumentParser:
                          "'once' meters the first picture and holds it, which "
                          "keeps the roll internally consistent and saves ~45 s "
                          "a frame; 'none' scans at the device's own settings; "
-                         "'fixed' scans every frame at --exposure-scale, with "
-                         "no metering at all (with --approved, the exposure "
-                         "its approved.json decided, unless --meter or "
-                         "--exposure-scale say otherwise)")
+                         "'fixed' (beta) scans every frame at "
+                         "--exposure-scale, with no metering at all (with "
+                         "--approved, the exposure its approved.json "
+                         "decided, unless --meter or --exposure-scale say "
+                         "otherwise)")
     ap.add_argument("--exposure-scale", default=None, metavar="R,G,B",
-                    help="with --meter fixed: the three scales of the "
+                    help="(beta) with --meter fixed: the three scales of the "
                          "scanner's own exposure every frame is scanned at, "
                          "as they are sent -- what the contact sheet shows. "
                          "Blue's exposure is held at the scanner's shortest "
@@ -1577,6 +1578,10 @@ def _main(locked: contextlib.ExitStack) -> int:
                 ap.error(f"{exc}. Fix it, or give --meter and --exposure-"
                          "scale of your own")
     settle_exposure(ap, args, block, block_from)
+    if args.meter == METER_FIXED:
+        # Beta (Stefan's call, 2026-12-05), said before the device opens as
+        # the window says it in its question.
+        print(contact.BETA_ROLL)
     if args.prescan_dpi is None:
         args.prescan_dpi = 300
     # Said before the device opens, not frame by frame after: at a prescan

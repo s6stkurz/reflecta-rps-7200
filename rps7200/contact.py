@@ -50,9 +50,29 @@ log space an exposure change is a uniform shift -- how an enlarger's exposure
 and filtration act on paper -- so moving a slider moves every frame by the
 same amount and the differences between frames stay on the sheet, where a
 per-frame stretch (`preview.render`) would take them off.
+
+**Clipping is judged where the sensor clipped, not on the corrected picture.**
+The correction dims every visible channel together (`shading.apply_shading`,
+``headroom_scale``, down to x0.5) when flat-fielding would push a pixel past
+full scale, so a sample the sensor read at its rail lands at 0.76-0.88 of it
+in the picture and a test at `RAIL` there sees nothing: a look with 56.6% of
+blue at the rail had 0.5% of it past 0.999 and was called "none over"
+(demo tour, 2026-12-04). So a prescan is read twice. Its picture (levels,
+the display) has the dimming undone, divided by the pass's ``headroom_scale``.
+Its **rail fractions** (`rail_fractions`) are the raw sample less its own
+column's dark floor, over what the sensor can still give above it: 1.0
+exactly at the rail, linear in exposure through zero, and independent of the
+correction's dimming and of column gain. A sample clips at an exposure where
+its rail fraction times the factor reaches 1, and **one already at the rail
+where it was read stays counted at any exposure** (Stefan's call, 2026-12-04):
+read at the rail it says only that it was at least that bright, so a slider
+that lowers the exposure cannot clear it -- "prescan again" can. A frame with
+no raw behind it (``rail=None``) is judged on the corrected picture as before,
+and says so.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
@@ -69,12 +89,46 @@ from .direct import (
 )
 from .framing import metering_slice
 from .protocol import FILM_BW, FILM_KODACHROME, FILM_NEGATIVE, FILM_POSITIVE
+from .shading import ShadingReference, dark_floor
 
 #: How the default exposure is taken from the walk's frames. Median and mean
 #: are per channel, in log space (exposure is multiplicative); "none clip" is
 #: the largest exposure at which no frame is over, which is the exposure of
 #: the frame nearest the rail.
 RULES = ("median", "mean", "none clip")
+
+#: The common exposure is **beta** (Stefan's call, 2026-12-05): "meter all
+#: frames the same", its rules and sliders, "Prescan again at this exposure"
+#: and a roll scanned ``fixed``. It was tried on one strip -- six frames of
+#: colour negative at 600 dpi, scanned four ways (per-frame metering, median,
+#: mean, none clip) -- and inverted, the four looked the same, so it is neither
+#: better nor worse for how the scans are used. What is known to be rough:
+#: blue's prediction (its RGBI response is not proportional to its exposure;
+#: -22..+18% against the constant `blue_rgbi_headroom` gives), and a look read
+#: on its own `framing.metering_slice`, which on one scan came out a different
+#: part of the frame than the walk's. The look has not run on the scanner.
+#:
+#: The words are here, once, so the window, its dialogs and log, and
+#: `tools/scan_roll.py` say the same thing and a test can hold them to it.
+BETA_BADGE = "BETA"
+#: The sheet's note under the switch, while it is on.
+BETA_NOTE = (
+    "Beta. Tried on one colour-negative strip at 600 dpi only: there it made "
+    "no visible difference to the inverted pictures. Blue is predicted only "
+    "roughly (up to about 20% off), so go by red and green, and a prescan "
+    "taken again can be read on a different part of a frame than the walk "
+    "was.")
+#: Said where a roll is scanned at the sheet's one exposure: its question,
+#: the log, and `tools/scan_roll.py --meter fixed`.
+BETA_ROLL = (
+    "Beta: scanning a roll at one exposure has been tried on one "
+    "colour-negative strip at 600 dpi only, where it made no visible "
+    "difference to the inverted pictures; blue is predicted only roughly.")
+#: Said where a look is taken: its question and the log.
+BETA_LOOK = (
+    "Beta: prescanning again at this exposure has not been checked on real "
+    "film yet, and the look can be read on a different part of a frame than "
+    "the walk was.")
 
 #: A frame is *over* where more than this fraction of its metering slice would
 #: sit at the rail in any channel. Half a percent is what metering's own 99.5th
@@ -92,9 +146,23 @@ TINT_ALPHA = 0.35
 #: own edge red (`tools/gui.EDGE_RGB`), which `rps7200` cannot import.
 MARK_RGB = (224, 48, 42)
 
-#: A sample at or above this fraction of full scale is at the rail. The same
-#: line `auto_exposure` draws to call a probe's level clipped.
+#: A sample of the *corrected* picture at or above this fraction of full scale
+#: is at the rail: the same line `auto_exposure` draws to call a probe's level
+#: clipped, and what a frame with no raw behind it is judged by. Where the raw
+#: is held a sample is at the rail when its rail fraction reaches 1.0
+#: (`rail_fractions`) -- the sensor's own, which the correction's dimming
+#: cannot move.
 RAIL = 0.999
+
+#: A channel's reason names how much of it was already at the rail where it
+#: was read once that is at least this much of the slice (half a tenth of a
+#: percent, which prints as 0.1%), and says "prescan again to see" only where
+#: the exposure judged is more than this many stops from the one it was read
+#: at: the same line `tools/gui.looks_said` draws for "taken at the exposure
+#: now chosen". At the exposure it was taken at a prescan is the measurement
+#: and there is nothing more to see.
+ALREADY_AT_RAIL = 0.0005
+READ_AT_THIS_STOPS = 0.05
 
 #: Where the percentile is read: metering's own.
 PERCENTILE = 99.5
@@ -149,6 +217,55 @@ def _fractions(image: np.ndarray) -> np.ndarray:
     return image.astype(np.float64)
 
 
+def rail_fractions(raw: np.ndarray, reference: ShadingReference | None,
+                   ccd_mask: bytes | None = None,
+                   maxval: int | None = None) -> np.ndarray:
+    """How far each visible sample of a raw pass is up its own column's range:
+    ``(raw - dark_j) / (maxval - dark_j)``, H x W x 3 float32, 1.0 exactly
+    where the sensor was at its rail.
+
+    ``raw`` is the pass as the scanner sent it, before the correction -- an
+    integer array of 8 or 16 bits, with the three visible channels first
+    (anything after them, infrared, is left out). ``dark_j`` is the
+    reference's own dark floor for the column (`shading.dark_floor`, found
+    through the pass's ``ccd_mask`` exactly as the correction finds it) and is
+    in 16-bit counts whatever the pass's depth, so it is brought to the pass's
+    ``maxval`` as `shading.scale_exposure` brings it, which is the pass's own
+    top (255 or 65535) where none is given. A reference with no dark phase, or
+    none at all, has a floor of zero.
+
+    What it is for: the correction can dim a picture to keep it off the rail
+    (``headroom_scale``), so the corrected picture says nothing certain of
+    where the sensor clipped; this does, because it is the raw sample over the
+    raw ceiling. It is linear in exposure through zero (the dark is an offset
+    the signal sits on), so a pass at ``k`` times the exposure reaches the
+    rail where ``rail * k`` reaches 1. Not clipped to anything below 0 -- a
+    sample under its floor is 0.
+    """
+    image = np.asarray(raw)
+    if image.ndim != 3 or image.shape[2] < 3:
+        raise ValueError("a raw pass is height x width x at least 3 channels")
+    if maxval is None:
+        if not np.issubdtype(image.dtype, np.integer):
+            raise ValueError("a float pass needs its maxval said")
+        maxval = int(np.iinfo(image.dtype).max)
+    top = float(maxval)
+    width = image.shape[1]
+    out = np.empty(image.shape[:2] + (3,), dtype=np.float32)
+    for c in range(3):
+        dark = (dark_floor(reference, c, width, ccd_mask) * (top / 65535.0)
+                if reference is not None else np.zeros(width))
+        span = np.maximum(top - dark, 1.0)
+        sample = image[..., c].astype(np.float64)
+        fraction = np.clip((sample - dark) / span, 0.0, 1.0)
+        # Exactly 1.0 at the rail, whatever the rounding above: a sample the
+        # sensor could not read higher than it did is the one thing this
+        # exists to find.
+        fraction[sample >= top] = 1.0
+        out[..., c] = fraction
+    return out
+
+
 @dataclass(eq=False)
 class FrameStats:
     """What one prescan says about exposure, from one reading of it.
@@ -157,12 +274,23 @@ class FrameStats:
     ``levels`` the 99.5th percentile of `metering_slice`, a fraction of full
     scale, at that exposure; ``values`` the slice's samples, sorted, per
     channel, so the fraction at the rail at any other exposure is one
-    `numpy.searchsorted` and not another pass over the picture.
+    `numpy.searchsorted` and not another pass over the picture. Both are of
+    the picture with the correction's dimming undone (``headroom_scale``),
+    which is what an undimmed probe reads.
+
+    ``rail`` is the same slice's rail fractions (`rail_fractions`), sorted,
+    per channel -- None where there was no raw behind the prescan, and the
+    clipping is then judged on ``values`` against `RAIL`. ``source_clipped``
+    is, per channel, the fraction of the slice that was at the sensor's rail
+    where it was read: counted as clipped at every exposure (`clipped`).
     """
 
     taken: tuple[float, ...]
     levels: tuple[float, ...]
     values: tuple[np.ndarray, ...]
+    rail: tuple[np.ndarray, ...] | None = None
+    source_clipped: tuple[float, ...] = (0.0, 0.0, 0.0)
+    headroom_scale: float = 1.0
 
     def level(self, channel: int, factor: float) -> float:
         """The 99.5th percentile were the exposure ``factor`` times what the
@@ -171,16 +299,35 @@ class FrameStats:
 
     def clipped(self, channel: int, factor: float) -> float:
         """The fraction of the slice at the rail at ``factor`` times the
-        prescan's exposure."""
-        values = self.values[channel]
-        if values.size == 0 or factor <= 0:
+        prescan's exposure.
+
+        On the rail fractions where the prescan has them: the samples whose
+        fraction times ``factor`` reaches 1, **and every one that was already
+        at the rail where it was read, at any factor** -- below the exposure it
+        was taken at too, where the rule alone would clear it. On the
+        corrected picture against `RAIL` where it has not.
+        """
+        if self.rail is None:
+            values = self.values[channel]
+            if values.size == 0 or factor <= 0:
+                return 0.0
+            first = int(np.searchsorted(values, RAIL / factor, side="left"))
+            return float(values.size - first) / values.size
+        rail = self.rail[channel]
+        if rail.size == 0:
             return 0.0
-        first = int(np.searchsorted(values, RAIL / factor, side="left"))
-        return float(values.size - first) / values.size
+        already = rail.size - int(np.searchsorted(rail, 1.0, side="left"))
+        if factor <= 0:
+            return float(already) / rail.size
+        reached = rail.size - int(np.searchsorted(rail, 1.0 / factor,
+                                                  side="left"))
+        return float(max(already, reached)) / rail.size
 
 
 def frame_stats(prescan: np.ndarray,
-                taken_scales: Sequence[float] = (1.0, 1.0, 1.0)) -> FrameStats:
+                taken_scales: Sequence[float] = (1.0, 1.0, 1.0), *,
+                rail: np.ndarray | None = None,
+                headroom_scale: float = 1.0) -> FrameStats:
     """Read a prescan once: the film's slice, its percentile, its samples.
 
     ``prescan`` is H x W x C with at least the three visible channels, an
@@ -188,6 +335,13 @@ def frame_stats(prescan: np.ndarray,
     where metering reads (`framing.metering_slice`, the film and not the clear
     aperture), found on the prescan as it is -- the same dark-pass rule
     `auto_exposure` keeps.
+
+    ``rail`` is the pass's rail fractions (`rail_fractions`), the same height
+    and width as ``prescan``, and ``headroom_scale`` the dimming the
+    correction applied to it (its report's, 1.0 where none): the picture is
+    divided by it before it is read, so levels and samples are what an
+    undimmed probe holds, and clipping is judged on ``rail``. Both left out,
+    it is read as it always was.
     """
     image = np.asarray(prescan)
     if image.ndim != 3 or image.shape[2] < 3:
@@ -196,32 +350,105 @@ def frame_stats(prescan: np.ndarray,
     taken = tuple(float(v) for v in taken_scales)[:3]
     if len(taken) != 3 or min(taken) <= 0:
         raise ValueError("taken_scales are three positive scales")
-    crop = _fractions(image[metering_slice(image)])
+    if not 0.0 < headroom_scale <= 1.0:
+        raise ValueError("headroom_scale is a factor above 0 and at most 1")
+    rail_array = None if rail is None else np.asarray(rail)
+    if rail_array is not None and (rail_array.ndim != 3
+                                   or rail_array.shape[2] < 3
+                                   or rail_array.shape[:2] != image.shape[:2]):
+        raise ValueError(
+            f"the rail fractions {rail_array.shape} are not the prescan's "
+            f"{image.shape[:2]}")
+    where = metering_slice(image)
+    crop = _fractions(image[where])
+    if headroom_scale != 1.0:
+        # What the correction took off to keep the picture off the rail, put
+        # back; held at 1.0, where an undimmed probe clips.
+        crop = np.minimum(crop / headroom_scale, 1.0)
     levels = tuple(
         float(np.percentile(crop[..., c], PERCENTILE)) if crop.size else 0.0
         for c in range(3)
     )
     values = tuple(np.sort(crop[..., c].ravel()) for c in range(3))
-    return FrameStats(taken, levels, values)
+    if rail_array is None:
+        return FrameStats(taken, levels, values, None, (0.0, 0.0, 0.0),
+                          float(headroom_scale))
+    seen = rail_array[where][..., :3]
+    rails = tuple(np.sort(seen[..., c].ravel()) for c in range(3))
+    source = tuple(
+        float(r.size - np.searchsorted(r, 1.0, side="left")) / r.size
+        if r.size else 0.0 for r in rails)
+    return FrameStats(taken, levels, values, rails, source,
+                      float(headroom_scale))
+
+
+def _cell_blocks(shape: tuple[int, ...], max_side: int | None
+                 ) -> tuple[int, int, int] | None:
+    """How a picture is shrunk to at most ``max_side`` a side: the block
+    size and the rows and columns it keeps, None where it is left as it is."""
+    if not (max_side and max(shape[:2]) > max_side):
+        return None
+    step = int(np.ceil(max(shape[:2]) / max_side))
+    return step, (shape[0] // step) * step, (shape[1] // step) * step
 
 
 def to_base(prescan: np.ndarray, taken_scales: Sequence[float] = (1.0, 1.0, 1.0),
-            max_side: int | None = None) -> np.ndarray:
+            max_side: int | None = None, *,
+            headroom_scale: float = 1.0) -> np.ndarray:
     """A prescan as the picture at scale 1.0: float32 fractions of full scale
     per unit of base exposure, which is what `render` takes.
 
     ``max_side`` block-averages it down to at most that many pixels a side --
     the cell the sheet draws, made once, so a slider move never reads the
-    prescan again.
+    prescan again. ``headroom_scale`` is the dimming the correction applied,
+    undone here as `frame_stats` undoes it, so the picture and the statistics
+    it is judged by are on one scale.
     """
     taken = np.asarray([float(v) for v in taken_scales][:3], dtype=np.float32)
     out = _fractions(np.asarray(prescan)[..., :3]).astype(np.float32) / taken
-    if max_side and max(out.shape[:2]) > max_side:
-        step = int(np.ceil(max(out.shape[:2]) / max_side))
-        h, w = (out.shape[0] // step) * step, (out.shape[1] // step) * step
+    if headroom_scale != 1.0:
+        out = out / np.float32(headroom_scale)
+    blocks = _cell_blocks(out.shape, max_side)
+    if blocks is not None:
+        step, h, w = blocks
         out = out[:h, :w].reshape(h // step, step, w // step, step, 3
                                   ).mean(axis=(1, 3))
     return out
+
+
+@dataclass(frozen=True)
+class CellRail:
+    """A frame's rail fractions at the size its picture is drawn, per unit of
+    the base exposure: what `render` paints red by.
+
+    ``base`` is the rail fraction over the scale it was taken at, so a pixel
+    clips at an exposure whose response multiplies it to 1 -- the same
+    arithmetic as the picture's own (`to_base`). ``source`` marks, per
+    channel, the pixels that were at the sensor's rail where they were read,
+    which clip at every exposure.
+    """
+
+    base: np.ndarray
+    source: np.ndarray
+
+
+def cell_rail(rail: np.ndarray,
+              taken_scales: Sequence[float] = (1.0, 1.0, 1.0),
+              max_side: int | None = None) -> CellRail:
+    """A pass's rail fractions (`rail_fractions`, or the cell-size sample of
+    them) as `render` takes them, at the picture's size.
+
+    ``max_side`` shrinks it as `to_base` does, by the largest sample in a
+    block and not their mean: a block is red where any sample in it clips.
+    """
+    taken = np.asarray([float(v) for v in taken_scales][:3], dtype=np.float32)
+    fractions = np.asarray(rail, dtype=np.float32)[..., :3]
+    blocks = _cell_blocks(fractions.shape, max_side)
+    if blocks is not None:
+        step, h, w = blocks
+        fractions = fractions[:h, :w].reshape(h // step, step, w // step,
+                                              step, 3).max(axis=(1, 3))
+    return CellRail(base=fractions / taken, source=fractions >= 1.0)
 
 
 def metered(stats: FrameStats, film: str, infrared: bool, *,
@@ -476,9 +703,18 @@ class Verdict:
 
 
 def judge(stats: FrameStats, exposure: Exposure) -> Verdict:
-    """Predict one frame at an exposure and say what is wrong with it."""
+    """Predict one frame at an exposure and say what is wrong with it.
+
+    A channel's ``clipped`` is `FrameStats.clipped` at the factor from the
+    prescan's exposure to this one, so where the prescan has its rail
+    fractions it includes every sample already at the sensor's rail, and the
+    reason says how many (and that a prescan again at this exposure would
+    show the rest, where this is not the exposure it was read at). A frame
+    judged on the corrected picture says that, as its last word on clipping.
+    """
     levels, clipped, capped, reasons = [], [], [], []
     over = under = False
+    judged_on_corrected = False
     for c in range(3):
         factor = exposure.response[c] / stats.taken[c]
         level = stats.level(c, factor)
@@ -491,7 +727,22 @@ def judge(stats: FrameStats, exposure: Exposure) -> Verdict:
         capped.append(bound)
         if part > OVER_CLIPPED:
             over = True
-            reasons.append(f"clips: {100 * part:.1f}% of {_NAMES[c]}")
+            said = f"clips: {100 * part:.1f}% of {_NAMES[c]}"
+            already = stats.source_clipped[c]
+            if already >= ALREADY_AT_RAIL:
+                said += (f" ({100 * already:.1f}% already at the rail where "
+                         "it was read")
+                # Only where this is not the exposure it was read at: there
+                # it is the measurement, and a prescan would say the same.
+                if factor <= 0 or abs(math.log2(factor)) >= READ_AT_THIS_STOPS:
+                    said += ": prescan again to see"
+                said += ")"
+            reasons.append(said)
+            judged_on_corrected = judged_on_corrected or stats.rail is None
+    if judged_on_corrected:
+        # No raw behind this prescan: its clipping is read off the corrected
+        # picture, where a dimmed pass hides what the sensor clipped.
+        reasons.append("clipping judged on the corrected picture")
     for c in range(3):
         if capped[c]:
             continue
@@ -541,8 +792,29 @@ def display_cuts(stats_list: Sequence[FrameStats], default: Exposure,
     return cuts
 
 
+def clip_mask(base_fraction: np.ndarray, exposure: Exposure,
+              rail: CellRail | None = None) -> np.ndarray:
+    """Which pixels of a frame the exposure puts at the rail, per channel:
+    a bool array shaped as ``base_fraction``.
+
+    With ``rail`` (`cell_rail`) it is where the sensor would clip -- the
+    pixel's rail fraction times the response reaches 1, or it was already at
+    the rail where it was read, which holds at every exposure. Without, it is
+    the corrected picture's prediction against `RAIL`, as it always was.
+    """
+    base = np.asarray(base_fraction, dtype=np.float32)[..., :3]
+    response = np.asarray(exposure.response, dtype=np.float32)
+    if rail is None:
+        return base * response >= RAIL
+    if rail.base.shape != base.shape:
+        raise ValueError(f"the rail {rail.base.shape} is not the picture's "
+                         f"{base.shape}")
+    return (rail.base * response >= 1.0) | rail.source
+
+
 def render(base_fraction: np.ndarray, exposure: Exposure, cuts: np.ndarray,
-           invert: bool, verdict: Verdict | None = None) -> np.ndarray:
+           invert: bool, verdict: Verdict | None = None,
+           rail: CellRail | None = None) -> np.ndarray:
     """One frame as the sheet shows it at an exposure: uint8, H x W x 3.
 
     ``base_fraction`` is the frame as it is at the device's base exposure
@@ -552,8 +824,9 @@ def render(base_fraction: np.ndarray, exposure: Exposure, cuts: np.ndarray,
     1.0, shown as log2 through the frozen ``cuts``, inverted for a negative
     (``invert``). A frame whose ``verdict`` is marked is washed with
     `MARK_RGB` at `TINT_ALPHA`; one that is *over* also has every pixel that
-    would reach the rail in any channel painted solid `MARK_RGB`. The rail is
-    read on the predicted value, per channel.
+    would reach the rail in any channel painted solid `MARK_RGB`. Where that
+    is read is `clip_mask`'s: on ``rail`` -- the frame's rail fractions at
+    this size -- where it is given, else on the predicted value, per channel.
     """
     base = np.asarray(base_fraction, dtype=np.float32)[..., :3]
     response = np.asarray(exposure.response, dtype=np.float32)
@@ -570,5 +843,5 @@ def render(base_fraction: np.ndarray, exposure: Exposure, cuts: np.ndarray,
         out = np.rint(out * (1.0 - TINT_ALPHA) + wash * TINT_ALPHA
                       ).astype(np.uint8)
         if verdict.over:
-            out[(predicted >= RAIL).any(axis=2)] = MARK_RGB
+            out[clip_mask(base, exposure, rail).any(axis=2)] = MARK_RGB
     return out

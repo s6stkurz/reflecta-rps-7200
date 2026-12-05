@@ -3212,3 +3212,81 @@ def test_a_finished_copy_whose_marker_stayed_is_not_called_unfinished(
     else:
         assert left.kind == "roll-copy"
         assert "a Duplicate that did not finish" in left.said
+
+
+# -- where an entry's pass stood against the sensor's rail --------------------
+
+
+def _raw_entry(tmp_path, *, report=True, corrections=None, reference=True,
+               width=16, lines=8, depth=16):
+    """An entry as the scanner files one: a raw pass whose edge columns the
+    correction lifts past full scale -- dimmed, so what is stored is not what
+    the sensor read at the top -- with its reference, and the dimming its
+    correction recorded."""
+    from rps7200.shading import apply_shading
+
+    rng = np.random.default_rng(4)
+    top = 65535 if depth == 16 else 255
+    raw = rng.integers(top // 4, top + 1, (lines, width, 3)).astype(
+        np.uint16 if depth == 16 else np.uint8)
+    raw[:, 0, :] = top                    # an edge the correction lifts
+    raw[:, width // 2, :] = top           # and one it does not
+    x = np.linspace(-1.0, 1.0, width)
+    light = 45000.0 * (1.0 - 0.25 * x ** 2)
+    ref = ShadingReference(
+        ref={c: light.copy() for c in range(3)},
+        mean={c: float(light.mean()) for c in range(3)},
+        pixels_per_line=width,
+        dark={c: np.full(width, 170.0) for c in range(3)},
+        dark_mean={c: 170.0 for c in range(3)})
+    _, shading = apply_shading(raw, ref, None)
+    meta = {"resolution_dpi": 300, "channels": 3, "channel_order": list("RGB"),
+            "width": width, "height": lines, "depth": depth, "film": "negative",
+            "bytes_per_line": width * (2 if depth == 16 else 1),
+            "shading": shading if report else None}
+    path = library.save(raw, meta, root=tmp_path, film=FilmNotes(),
+                        reference=ref if reference else None,
+                        corrections=corrections)
+    return path, raw, ref, shading
+
+
+def test_an_entrys_rail_is_its_raw_over_its_own_range_and_its_recorded_dimming(
+        tmp_path):
+    from rps7200 import contact
+
+    path, raw, ref, report = _raw_entry(tmp_path)
+    assert report["headroom_scale"] < 1.0
+    rail, scale = library.rail_of(path)
+    assert scale == pytest.approx(report["headroom_scale"], abs=1e-9)
+    assert np.array_equal(rail, contact.rail_fractions(raw, ref))
+    middle = raw.shape[1] // 2
+    assert (rail[:, 0] == 1.0).all() and (rail[:, middle] == 1.0).all()
+    # corrected the way the sheet shows it, the one the correction does not
+    # lift sits well under the rail: this is what the sheet could not see
+    picture, _record = library.corrected(path)
+    assert picture[:, middle].max() < 0.9 * 65535
+    assert picture[:, 0].max() >= 0.999 * 65535
+
+
+def test_an_8_bit_entrys_rail_is_read_on_its_own_scale(tmp_path):
+    path, raw, _ref, _report = _raw_entry(tmp_path, depth=8)
+    rail, _scale = library.rail_of(path)
+    assert raw.dtype == np.uint8
+    assert (rail[:, 0] == 1.0).all() and rail.max() <= 1.0
+
+
+def test_an_entry_that_recorded_no_dimming_is_dimmed_as_the_correction_does_now(
+        tmp_path):
+    path, _raw, _ref, report = _raw_entry(tmp_path, report=False)
+    _rail, scale = library.rail_of(path)
+    assert scale == pytest.approx(report["headroom_scale"], abs=1e-3)
+
+
+def test_an_entry_with_no_raw_to_read_has_no_rail(tmp_path):
+    """Whatever `corrected` does not call "applied": filed already corrected,
+    with no reference, raw on purpose."""
+    corrected_when_filed, *_ = _raw_entry(tmp_path / "a",
+                                          corrections=["shading"])
+    assert library.rail_of(corrected_when_filed) is None
+    no_reference, *_ = _raw_entry(tmp_path / "b", reference=False)
+    assert library.rail_of(no_reference) is None

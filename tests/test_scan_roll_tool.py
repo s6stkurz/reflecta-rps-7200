@@ -5016,6 +5016,31 @@ def test_a_fixed_roll_scans_every_frame_at_the_exposure_it_was_given(
     assert settings["exposure"] is None
 
 
+def test_a_fixed_roll_says_it_is_beta(tmp_path, monkeypatch, capsys):
+    """Stefan's call, 2026-12-05: a roll at one exposure is beta, and the tool
+    says so in the window's words (`contact.BETA_ROLL`)."""
+    from rps7200 import contact
+
+    run(tmp_path, monkeypatch, "--meter", "fixed",
+        "--exposure-scale", "1.5,2.0,0.4765", "--frames", "1")
+    assert contact.BETA_ROLL in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("meter", ["each", "once", "none"])
+def test_a_roll_that_meters_is_not_said_to_be_beta(
+        tmp_path, monkeypatch, capsys, meter):
+    run(tmp_path, monkeypatch, "--meter", meter, "--frames", "1")
+    assert "Beta" not in capsys.readouterr().out
+
+
+def test_the_fixed_meter_is_called_beta_in_the_help(monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["scan_roll.py", "--help"])
+    with pytest.raises(SystemExit):
+        scan_roll.main()
+    out = " ".join(capsys.readouterr().out.split())
+    assert "'fixed' (beta)" in out and "(beta) with --meter fixed" in out
+
+
 @pytest.mark.parametrize("meter", ["each", "once", "none"])
 def test_the_other_meters_hand_the_driver_no_exposure(
         tmp_path, monkeypatch, meter):

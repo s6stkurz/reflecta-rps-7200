@@ -64,6 +64,7 @@ from typing import Any, TypeGuard
 import numpy as np
 
 from . import locks, storage, tiff
+from .contact import rail_fractions
 from .direct import (
     SHADING_SKIPPED_EXPLICIT,
     DirectScanner,
@@ -1655,6 +1656,41 @@ def correct(image: np.ndarray, record: dict[str, Any]
     record["corrected"] = "applied"
     record["shading_report"] = report
     return image, record
+
+
+def rail_of(path: Path | str) -> tuple[np.ndarray, float] | None:
+    """Where an entry's pass stood against the sensor's rail, from what it
+    stores: ``(rail fractions, headroom_scale)``, or None.
+
+    The rail fractions are `contact.rail_fractions` of the entry's raw decode,
+    its own reference and its own CCD mask -- H x W x 3 float32, 1.0 where the
+    sensor was at its rail -- and ``headroom_scale`` is the dimming the
+    correction applied to that pass: the one its calibration report recorded
+    (``calibration.report.headroom_scale``), which is what a picture written
+    on the day was dimmed by, and where an older entry did not record it,
+    what `correct` makes of it today. Together they are what the contact
+    sheet judges clipping by (`contact.frame_stats`), the same two things a
+    pass hands over live (`session.pass_rail`).
+
+    None where the entry holds no raw to read them from: filed already
+    corrected (legacy), raw on purpose or with no reference, with no mask
+    where its columns need one -- whatever `correct` does not call "applied"
+    -- or where its pixels are not an integer picture of three channels or
+    more. A pass whose own ``scan.tif`` cannot be read raises, as `load` does.
+    """
+    image, record = load(path)
+    if (image.ndim != 3 or image.shape[2] < 3
+            or not np.issubdtype(image.dtype, np.integer)):
+        return None
+    _, record = correct(image, record)
+    if record.get("corrected") != "applied":
+        return None
+    report = (record.get("calibration") or {}).get("report")
+    scale = report.get("headroom_scale") if isinstance(report, dict) else None
+    if not isinstance(scale, (int, float)) or not 0.0 < scale <= 1.0:
+        scale = (record.get("shading_report") or {}).get("headroom_scale", 1.0)
+    return (rail_fractions(image, record["reference"], record["ccd_mask"]),
+            float(scale))
 
 
 def read_raw(path: Path | str) -> bytes | None:

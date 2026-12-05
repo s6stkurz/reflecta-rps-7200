@@ -520,8 +520,12 @@ def test_send_prints_an_answer_a_cp1252_console_cannot_show(tmp_path,
 
 
 def _replay(rule="median", overall=0.0, channels=(0.0, 0.0, 0.0), count=4,
-            film="negative", infrared=False):
-    """`tour.replay_common` of a synthetic negative strip, nothing painted."""
+            film="negative", infrared=False, rails=None):
+    """`tour.replay_common` of a synthetic negative strip, nothing painted.
+
+    ``rails`` gives a frame the sheet's raw for it, by number:
+    ``(rail fractions, headroom_scale)`` of its walked prescan, which
+    the cell holds as the tour reads it from the sheet (`Tour.common_cells`)."""
     from conftest import negative_prescan
     from rps7200 import contact, preview
 
@@ -529,8 +533,15 @@ def _replay(rule="median", overall=0.0, channels=(0.0, 0.0, 0.0), count=4,
         image = negative_prescan(float(n), seed=n)
         pixels = preview.sample(image, 0.5, 0.0, 0.0, image.shape[1] // 2,
                                 image.shape[0] // 2)
+        held = None
+        if rails and n in rails:
+            rail, scale = rails[n]
+            held = (rail, scale, preview.sample(
+                rail, 0.5, 0.0, 0.0, image.shape[1] // 2,
+                image.shape[0] // 2))
         return SimpleNamespace(number=n, blank=False, walked=image,
-                               pixels=pixels, look=None, paint=lambda a: a)
+                               pixels=pixels, look=None, paint=lambda a: a,
+                               walked_rail=held, look_rail=None)
 
     cells = [cell(n) for n in range(1, count + 1)]
     common = contact.Common(rule=rule, overall=overall, channels=channels)
@@ -561,6 +572,68 @@ def test_a_frame_drawn_as_contact_draws_it_has_no_problem():
                 == [], cell.number
     # and the unmarked ones are exactly their plain print
     assert all(np.array_equal(c.marked, c.plain) for c in clean.cells.values())
+
+
+def test_a_frame_whose_raw_clipped_is_judged_and_drawn_by_the_rail():
+    """The tour replays the sheet's own arithmetic, rail and all: a prescan
+    the correction dimmed, with a third of its blue at the sensor's rail, is
+    over in the replay though its corrected picture reaches nothing, the
+    pixels painted red are the sensor's, and what the sheet painted from
+    them is judged clean."""
+    plain = _replay()
+    assert not plain.cells[2].verdict.over
+    from conftest import negative_prescan
+
+    shape = negative_prescan(2.0, seed=2).shape[:2]
+    rail = np.full(tuple(shape) + (3,), 0.02, dtype=np.float32)
+    rail[:, : shape[1] // 3, 2] = 1.0
+    held = _replay(rails={2: (rail, 0.8)})
+    cell = held.cells[2]
+    assert cell.stats.rail is not None and cell.stats.headroom_scale == 0.8
+    assert cell.verdict.over and cell.verdict.clipped[2] > 0.2
+    assert any(r.startswith("clips:") and "% of blue" in r
+               for r in cell.verdict.reasons), cell.verdict.reasons
+    assert cell.rail.any(), "the pixels the sensor clipped are painted"
+    assert tour.judge_common_cell(cell.marked, cell, _caption(cell)) == []
+    # the frames beside it, which hold no raw, are judged on their pictures
+    for n in (1, 3, 4):
+        assert held.cells[n].stats.rail is None
+        assert held.cells[n].verdict.over == plain.cells[n].verdict.over
+    # and a frame painted without those pixels red is one the tour catches
+    shot = cell.marked.copy()
+    gone = np.argwhere(cell.rail & ~cell.edge_mask)[0]
+    shot[tuple(gone)] = cell.plain[tuple(gone)]
+    problems = tour.judge_common_cell(shot, cell, _caption(cell))
+    assert any("would clip are not painted red" in p for p in problems), problems
+
+
+def test_none_clip_excuses_only_what_the_exposure_did_not_put_at_the_rail():
+    """"None clip" leaves a frame over in three ways, and only the first is a
+    fault: clipped beyond the samples already at the rail in its prescan, in
+    a channel the exposure could lower; clipped only in those samples; clipped
+    only in a channel held at its floor."""
+    from rps7200 import contact
+
+    def frame(clipped, source):
+        return SimpleNamespace(
+            verdict=SimpleNamespace(clipped=clipped),
+            stats=SimpleNamespace(source_clipped=source))
+
+    big = 2 * contact.OVER_CLIPPED
+    replay = SimpleNamespace(cells={
+        1: frame((0.0, 0.0, big), (0.0, 0.0, 0.0)),          # the exposure's
+        2: frame((0.0, 0.0, 0.3), (0.0, 0.0, 0.3)),          # all already there
+        3: frame((0.0, 0.0, 0.3), (0.0, 0.0, 0.1)),          # some of it is not
+        4: frame((0.0, 0.0, 0.3), (0.0, 0.0, 0.0)),          # but blue is held
+        5: frame((big, 0.0, 0.0), (big, 0.0, 0.0)),          # red, already
+    })
+    over = [1, 2, 3, 4, 5]
+    free = [0, 1, 2]
+    assert tour.none_clip_excused(replay, over, free) == (
+        [1, 3, 4], [2, 5], [])
+    # with blue held at its floor nothing that clips only in blue is a fault
+    unheld, already, held = tour.none_clip_excused(replay, over, [0, 1])
+    assert (unheld, already, held) == ([], [5], [1, 2, 3, 4])
 
 
 def test_a_red_pixel_the_verdict_does_not_call_clipped_is_a_defect():

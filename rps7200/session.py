@@ -54,7 +54,7 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from . import export, hostload, library, locks, preview, storage, tiff
+from . import contact, export, hostload, library, locks, preview, storage, tiff
 from .awake import KeepAwake
 from .console import DeferredInterrupt
 from .direct import (
@@ -1056,21 +1056,37 @@ def look_prescans(library_root: Any, folder: Any,
     """The library entry of each place's newest look prescan of one walk, by
     place: what a contact sheet reopened shows in place of its predictions.
 
+    The newest of a place wins (entry ids start with their time), the older
+    ones being `look_entries`' to read. A walk's own prescan and its frames
+    are never a look: they are other kinds. None, and nothing found, for a
+    walk with no id.
+    """
+    return {number: entries[-1]
+            for number, entries in look_entries(library_root, folder,
+                                                walk_id).items()}
+
+
+def look_entries(library_root: Any, folder: Any,
+                 walk_id: str | None) -> dict[int, list[Path]]:
+    """Every look prescan of one walk, by place, each place's oldest first:
+    `look_prescans` takes the last of each, and `tools/contact_check.py` reads
+    them all -- a strip looked at again at another exposure keeps the first
+    look's entries, which only the newest of a place hides.
+
     A look prescan (`Look`, `LOOK_KIND`) is found by its `roll_membership` --
     kind, folder and place -- and by the walk it looked again at
     (`extra.look.walk_id`), never by a place alone: a walk made again over
     the same strip has other pictures at the same places. A folder is the one
     named, resolved; an entry whose folder is no longer there -- the roll was
     renamed or moved since -- is taken for the walk's too, since the walk's id
-    went with the folder. The newest of a place wins (entry ids start with
-    their time), a walk's own prescan and its frames never: they are other
-    kinds. None, and nothing found, for a walk with no id.
+    went with the folder. Ids start with the UTC time, so the later of two
+    sorts last. None, and nothing found, for a walk with no id.
 
     Read from the entries' records, the few the library's own index names by
     the tag every look prescan carries -- not every record in the library --
     and from them all where that index cannot be read.
     """
-    out: dict[int, Path] = {}
+    out: dict[int, list[Path]] = {}
     if not isinstance(walk_id, str) or not walk_id or library_root is None:
         return out
     root = Path(library_root)
@@ -1088,7 +1104,6 @@ def look_prescans(library_root: Any, folder: Any,
                 candidates.append(root / str(row["id"]))
     else:
         candidates = [p.parent for p in sorted(root.glob("*/scan.json"))]
-    newest: dict[int, str] = {}
     for entry in candidates:
         record = library._read_record(entry)
         if record is None or LOOK_KIND not in (record.get("tags") or ()):
@@ -1105,11 +1120,9 @@ def look_prescans(library_root: Any, folder: Any,
         if not (there and (_same_folder(there, folder)
                            or not Path(str(there)).exists())):
             continue
-        number = int(member["number"])
-        # Ids start with the UTC time: the later of two is the greater.
-        if number not in newest or entry.name > newest[number]:
-            newest[number] = entry.name
-            out[number] = entry
+        out.setdefault(int(member["number"]), []).append(entry)
+    for found in out.values():
+        found.sort(key=lambda p: p.name)
     return out
 
 
@@ -1272,6 +1285,41 @@ def bytes_are_another_pass(scanner: Any, raw_pixels: Any) -> bool:
     """
     last = getattr(scanner, "last_pixels_raw", None)
     return raw_pixels is not None and last is not None and last is not raw_pixels
+
+
+def pass_rail(raw: Any, capture: dict[str, Any] | None,
+              meta: dict[str, Any] | None
+              ) -> tuple[np.ndarray, float] | None:
+    """Where a pass stood against the sensor's rail, from what the scanner
+    held as it was taken: ``(rail fractions, headroom_scale)``, or None.
+
+    ``raw`` is the pass's raw pixels (`last_pixels_raw`), ``capture`` its
+    own `capture_record` -- the reference and CCD mask that correct it, taken
+    the moment the pass was -- and ``meta`` its own record, whose ``shading``
+    report says by how much the correction dimmed the picture. The contact
+    sheet judges clipping by the rail fractions (`contact.rail_fractions`):
+    the corrected picture cannot say where the sensor clipped once it has
+    been dimmed. Nothing is sent to the device and nothing is read from it:
+    a few milliseconds of arithmetic at the 300 dpi a walk or a look is taken
+    at. The same two things `library.rail_of` gives for a pass filed.
+
+    None where one cannot be had: no raw (a stand-in serving a picture
+    corrected when it was kept), no reference to say where the dark floor is,
+    or a pass that was not corrected, whose picture carries no dimming to
+    undo and whose raw is what it shows.
+    """
+    held = capture or {}
+    report = (meta or {}).get("shading")
+    reference = held.get("reference")
+    if (not isinstance(raw, np.ndarray) or raw.ndim != 3 or raw.shape[2] < 3
+            or not np.issubdtype(raw.dtype, np.integer)
+            or reference is None or not isinstance(report, dict)):
+        return None
+    scale = report.get("headroom_scale", 1.0)
+    if not isinstance(scale, (int, float)) or not 0.0 < scale <= 1.0:
+        scale = 1.0
+    return (contact.rail_fractions(raw, reference, held.get("ccd_mask")),
+            float(scale))
 
 
 def roll_frame_label(roll: str, number: int) -> str:
@@ -5657,6 +5705,14 @@ class Result:
     #: place. 0 for a pass of a roll from before strips, whose number is its
     #: place (``number``), and of no roll.
     roll_number: int = 0
+    #: Where the pass stood against the sensor's rail, for the contact sheet
+    #: (`pass_rail`): its rail fractions, H x W x 3 float32 and the shape of
+    #: ``image``, and the dimming its correction applied to the picture
+    #: (``headroom_scale``). Only a walk's prescan and a look carry them, and
+    #: only where the pass was corrected from raw bytes held -- None, and 1.0,
+    #: for the rest, which the sheet then judges on the corrected picture.
+    rail: np.ndarray | None = None
+    headroom_scale: float = 1.0
 
 
 #: What became of one writer job: see `Filing`.
@@ -8788,6 +8844,10 @@ class ScanSession:
                         number=number,
                         roll_number=rn if strip is not None else 0,
                         owed=bool(rf.prescan_meta),
+                        # Where the pass stood against the sensor's rail,
+                        # which the sheet judges clipping by.
+                        rail=pass_rail(rf.raw_prescan, rf.prescan_capture,
+                                       rf.prescan_meta),
                     )
                     copies_only = {"resolution_dpi": job.prescan_resolution}
                     self._file(
@@ -9409,6 +9469,11 @@ class ScanSession:
                                      else 0),
                         # Filed below where it published a record of itself.
                         owed=bool(rf.prescan_meta),
+                        # A walk's, which the contact sheet judges clipping
+                        # on; a real roll's prescan is on no sheet.
+                        rail=(pass_rail(rf.raw_prescan, rf.prescan_capture,
+                                        rf.prescan_meta)
+                              if job.dry_run else None),
                     )
                     # Filed in its own right, raw, with its own bytes, mask
                     # and reference, on a walk and on a real roll alike, and
@@ -10204,6 +10269,7 @@ class ScanSession:
         number: int = 0,
         owed: bool = False,
         roll_number: int = 0,
+        rail: tuple[np.ndarray, float] | None = None,
     ) -> int:
         """Hand the UI a working copy small enough to keep.
 
@@ -10223,9 +10289,17 @@ class ScanSession:
 
         ``owed`` for a pass the caller files next under this seq with an
         entry: owed from before the window can see it (`filing`).
+
+        ``rail`` is `pass_rail`'s answer for a walk's prescan or a look, which
+        the result then carries beside its picture. It is the picture's own
+        shape, which a prescan is delivered at (`downscale` leaves 1400 pixels
+        or less as they are): one that is not is left off, never matched to a
+        picture it is not of.
         """
         working = np.array(preview.downscale(image, preview.PREVIEW_MAX_SIDE),
                            order="C", copy=True)
+        if rail is not None and rail[0].shape[:2] != working.shape[:2]:
+            rail = None
         if position is None:
             position = self._position()
         self._seq += 1
@@ -10235,6 +10309,8 @@ class ScanSession:
             seq=self._seq, kind=kind, label=label, image=working, meta=dict(meta),
             registration=dict(registration or {}), position=position,
             number=number, roll_number=roll_number,
+            rail=rail[0] if rail is not None else None,
+            headroom_scale=rail[1] if rail is not None else 1.0,
         ))
         return self._seq
 

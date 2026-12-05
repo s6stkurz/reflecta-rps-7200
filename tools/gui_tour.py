@@ -554,12 +554,18 @@ def replay_common(cells: list, common: Any, film: str, infrared: bool) -> Any:
     them, whatever has been looked at; a frame is judged on its look where it
     has one.
 
+    A frame the sheet holds its raw for also has ``walked_rail`` and
+    ``look_rail`` -- None, or ``(rail fractions, headroom_scale, the rail
+    sampled at the cell's size)`` of the walk's prescan and of the look
+    (`tools.gui.rail_read`): clipping is judged on them where they are, and on
+    the corrected picture where they are not, exactly as the sheet does.
+
     Returns a namespace: ``exposure``, ``default``, ``cuts``, ``invert`` and
-    ``cells`` -- by number: ``verdict`` (None for a blank place), ``plain``
-    and ``marked`` (uint8, edges painted), ``rail`` (the pixels predicted at
-    the rail), ``edge_mask``, ``clipped_columns`` (the columns the exposure
-    or the roll's mapping clips in every row, flat on screen by design) and
-    ``blank``.
+    ``cells`` -- by number: ``verdict`` (None for a blank place), ``stats``
+    (what the verdict was judged on), ``plain`` and ``marked`` (uint8, edges
+    painted), ``rail`` (the pixels predicted at the rail), ``edge_mask``,
+    ``clipped_columns`` (the columns the exposure or the roll's mapping clips
+    in every row, flat on screen by design) and ``blank``.
     """
     from rps7200 import contact
 
@@ -567,7 +573,17 @@ def replay_common(cells: list, common: Any, film: str, infrared: bool) -> Any:
     walked = [c for c in cells if not c.blank]
     if not walked:
         raise ValueError("no walked frame holds a picture to decide from")
-    stats = [contact.frame_stats(c.walked, unit) for c in walked]
+
+    def rail_of(held):
+        """``(rail, headroom_scale, rail at the cell's size)`` of what a cell
+        holds, or the corrected picture's own: none, and no dimming."""
+        return held if held is not None else (None, 1.0, None)
+
+    stats = []
+    for c in walked:
+        held, headroom, _pixels = rail_of(getattr(c, "walked_rail", None))
+        stats.append(contact.frame_stats(c.walked, unit, rail=held,
+                                         headroom_scale=headroom))
     default = contact.default_scales(stats, film, infrared, common.rule)
     at_default = contact.scan_scales(
         default, contact.Common(rule=common.rule), film, infrared)
@@ -579,13 +595,20 @@ def replay_common(cells: list, common: Any, film: str, infrared: bool) -> Any:
     for c in cells:
         image, taken, pixels = ((c.walked, unit, c.pixels) if c.look is None
                                 else c.look)
-        verdict = (None if c.blank else
-                   contact.judge(contact.frame_stats(image, taken), exposure))
-        base = contact.to_base(pixels, taken)
-        plain = c.paint(contact.render(base, exposure, cuts, invert, None))
-        marked = c.paint(contact.render(base, exposure, cuts, invert, verdict))
+        rail, headroom, rail_pixels = rail_of(
+            getattr(c, "walked_rail", None) if c.look is None
+            else getattr(c, "look_rail", None))
+        read = contact.frame_stats(image, taken, rail=rail,
+                                   headroom_scale=headroom)
+        verdict = None if c.blank else contact.judge(read, exposure)
+        base = contact.to_base(pixels, taken, headroom_scale=headroom)
+        at = (None if rail is None or rail_pixels is None
+              else contact.cell_rail(rail_pixels, taken))
+        plain = c.paint(contact.render(base, exposure, cuts, invert, None, at))
+        marked = c.paint(contact.render(base, exposure, cuts, invert, verdict,
+                                        at))
         predicted = np.asarray(base, dtype=np.float32)[..., :3] * response
-        at_rail = predicted >= contact.RAIL
+        at_rail = contact.clip_mask(base, exposure, at)
         # A column the roll's one mapping clips in every row of every channel
         # -- the unexposed base beside a frame, past the cuts -- is flat on
         # screen though the picture there is not: the roll's, not an invented
@@ -594,12 +617,41 @@ def replay_common(cells: list, common: Any, film: str, infrared: bool) -> Any:
         lo, hi = cuts[:, 0].astype(np.float32), cuts[:, 1].astype(np.float32)
         flat = ((logs <= lo).all(axis=0) | (logs >= hi).all(axis=0)).all(axis=1)
         out[c.number] = SimpleNamespace(
-            number=c.number, blank=c.blank, verdict=verdict, plain=plain,
+            number=c.number, blank=c.blank, verdict=verdict, stats=read,
+            plain=plain,
             marked=marked, rail=at_rail.any(axis=2),
             clipped_columns=flat | at_rail.all(axis=(0, 2)),
             edge_mask=(c.paint(np.zeros_like(plain)) != 0).any(axis=2))
     return SimpleNamespace(exposure=exposure, default=default, cuts=cuts,
                            invert=invert, cells=out)
+
+
+def none_clip_excused(replay: Any, over: list[int], free: list[int]
+                      ) -> tuple[list[int], list[int], list[int]]:
+    """The frames "none clip" leaves over, in the three kinds they come in:
+    ``(unheld, already, held)``.
+
+    ``unheld`` is a fault: a frame the exposure itself clips in a channel it
+    could lower (``free``) -- what a clipped fraction beyond the samples
+    already at the rail says. ``already`` clip only in those samples, read at
+    the sensor's rail in the prescan the frame is judged from, which
+    `contact` counts at every exposure however low. ``held`` clip only in a
+    channel the exposure cannot lower (blue at its floor). The last two are
+    said, not failed."""
+    from rps7200 import contact
+
+    def by_exposure(n: int, c: int) -> float:
+        cell = replay.cells[n]
+        return cell.verdict.clipped[c] - cell.stats.source_clipped[c]
+
+    unheld = [n for n in over if any(
+        by_exposure(n, c) > contact.OVER_CLIPPED for c in free)]
+    rest = set(over) - set(unheld)
+    already = sorted(n for n in rest if any(
+        replay.cells[n].verdict.clipped[c] > contact.OVER_CLIPPED
+        for c in free))
+    held = sorted(rest - set(already))
+    return unheld, already, held
 
 
 def judge_common_cell(shot: Any, cell: Any, caption: str) -> list[str]:
@@ -1685,6 +1737,15 @@ class Tour:
         switch off draws from too."""
         import tools.gui as gui
 
+        def rail_held(r, held):
+            """What the sheet holds of where ``held`` (a result or a look)
+            stood against the rail: the rail, its dimming, and the rail as
+            the cell samples it -- or None, where it holds none."""
+            rail, scale = gui.rail_read(held)
+            if rail is None:
+                return None
+            return rail, scale, sheet._cell_pixels(r, rail)
+
         cells = []
         for r in sheet.frames:
             look = sheet.looks.get(r.number)
@@ -1697,6 +1758,8 @@ class Tour:
                 walked=np.asarray(r.image), pixels=sheet._cell_pixels(r),
                 look=None if look is None else (
                     look.image, look.taken, sheet._cell_pixels(r, look.image)),
+                walked_rail=rail_held(r, r),
+                look_rail=None if look is None else rail_held(r, look),
                 paint=paint))
         return cells
 
@@ -1774,7 +1837,7 @@ class Tour:
                 if any(r.startswith("clips:" if kind == "over" else "thin:")
                        for r in verdict.reasons):
                     found.append(n)
-            elif any((r.startswith("clips:") and r.endswith(f"of {channel}"))
+            elif any((r.startswith("clips:") and f"% of {channel}" in r)
                      if kind == "over"
                      else (r.startswith("thin:") and f": {channel} peaks" in r)
                      for r in verdict.reasons):
@@ -1883,6 +1946,13 @@ class Tour:
         self.check(name, "the sheet starts with the switch off and every "
                    "slider at 0", not sheet.common_on
                    and sheet.common == contact.Common(), repr(sheet.common))
+        # Beta (Stefan's call, 2026-12-05): said beside the switch whether it
+        # is on or off, in the words `contact` keeps.
+        self.check(name, "the switch says it is beta, on or off",
+                   sheet.l_badge.winfo_ismapped()
+                   and sheet.l_badge.cget("text") == contact.BETA_BADGE,
+                   f"{sheet.l_badge.cget('text')!r}, drawn: "
+                   f"{bool(sheet.l_badge.winfo_ismapped())}")
         off = self.shoot_cells("common-off", sheet)
         self.check(name, "a thumbnail per frame with the switch off",
                    len(off) == len(sheet.frames) > 0,
@@ -1923,6 +1993,10 @@ class Tour:
         self.check(name, "the switch shows the rule box and four sliders",
                    sheet.common_on and len(sheet.c_stops) == 4 and not hidden,
                    f"not drawn: {hidden}")
+        self.check(name, "and its panel says it is beta and what is rough",
+                   sheet.l_beta.winfo_ismapped()
+                   and sheet.l_beta.cget("text") == contact.BETA_NOTE,
+                   f"drawn: {bool(sheet.l_beta.winfo_ismapped())}")
         self.check(name, "and the meter box is greyed, the roll not metered",
                    str(sheet.c_meter["state"]) == "disabled"
                    and "not metered" in sheet.l_meter.cget("text"),
@@ -1974,21 +2048,32 @@ class Tour:
                 # the exposure cannot lower: blue held at the scanner's
                 # shortest exposure (its floor, gain at its least) is over
                 # target on a frame bright enough, and the sheet's caption
-                # says so. Only that is excused, and said.
+                # says so. And except for what the exposure did not put at
+                # the rail: samples already at the sensor's rail in the
+                # prescan are counted at every exposure (`contact`), so a
+                # prescan with a tenth of its blue there is over at any
+                # exposure on the sheet, however low -- the demo's walk
+                # prescans have ~30% of blue there at scale 1.0, being an
+                # RGBI entry's planes. Only those two are excused, and said.
                 free = [c for c in range(3)
                         if sheet.exposure.limited[c] != "floor"]
-                unheld = [n for n in over if any(
-                    replay.cells[n].verdict.clipped[c] > contact.OVER_CLIPPED
-                    for c in free)]
-                held = sorted(set(over) - set(unheld))
+                unheld, already, held = none_clip_excused(replay, over, free)
+                said = []
+                if already:
+                    said.append(
+                        f"frames {already} clip only in samples already at "
+                        "the rail in the prescan they were judged from, "
+                        "which are counted at every exposure")
+                if held:
+                    said.append(
+                        f"frames {held} clip only in a channel held at its "
+                        "floor (blue's shortest exposure and lowest gain), "
+                        "which no exposure on the sheet can lower")
                 self.check(name, "none clip: no frame is over, by its "
                            "definition",
-                           "fail" if unheld else "warn" if held else "pass",
+                           "fail" if unheld else "warn" if said else "pass",
                            f"over: {unheld}" if unheld else
-                           f"frames {held} clip only in a channel held at "
-                           "its floor (blue's shortest exposure and lowest "
-                           "gain), which no exposure on the sheet can lower"
-                           if held else "none over")
+                           "; ".join(said) if said else "none over")
         if len(scales) == len(contact.RULES):
             median, clip = scales["median"], scales["none clip"]
             self.check(name, "none clip never takes more exposure than the "

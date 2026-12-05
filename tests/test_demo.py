@@ -1933,20 +1933,24 @@ def test_another_librarys_likenesses_are_kept(tmp_path):
 
 
 def calibrated_entry(root, lines=8, width=12, channels=3, dpi=900,
-                     prescan=None, seed=5, high=60000):
+                     prescan=None, seed=5, high=60000, image=None):
     """An entry as the scanner files one: raw pixels, their bytes, and the
     reference and mask that correct them.
 
     The reference varies column to column and the mask reads every other CCD
     column, as a pass below the native resolution does -- so a correction
     applied at the wrong columns shows, where a flat one would hide it.
+    ``image`` is the raw pass itself, where a test wants one of its own
+    (``lines``, ``width`` and ``channels`` then follow it).
     """
     from rps7200.direction import encode_index
     from rps7200.shading import MASK_USED, ShadingReference
 
     rng = np.random.default_rng(seed)
-    image = rng.integers(2000, high, (lines, width, channels),
-                         dtype=np.uint16)
+    if image is None:
+        image = rng.integers(2000, high, (lines, width, channels),
+                             dtype=np.uint16)
+    lines, width, channels = image.shape
     ccd = 2 * width + 4
     mask = bytearray([0x70]) * ccd
     for j in range(width):
@@ -3593,3 +3597,126 @@ def test_the_sheets_prediction_and_the_look_agree_for_a_stored_rgbi_frame(
         else:
             assert taken.level(c, 1.0) == pytest.approx(
                 verdict.levels[c], rel=0.05, abs=0.02), c
+
+
+def _film_between_clear_margins(lines=120, width=160, margin=14, seed=5):
+    """A raw RGBI pass as an entry stores one: a dark film, a good part of
+    its blue read at the sensor's rail, between two clear margins read at the
+    rail in every channel.
+
+    The margins are what the correction cannot hold under full scale at the
+    columns it lifts, so it dims the whole pass to keep them there
+    (`headroom_scale`) -- and, outside the metering slice as they are, they
+    leave nothing in it to say so: the film's own blue, at the rail, lands
+    at three quarters of it.
+    """
+    rng = np.random.default_rng(seed)
+    image = np.empty((lines, width, 4), dtype=np.uint16)
+    for c in (0, 1, 3):
+        image[..., c] = rng.integers(1500, 6000, (lines, width))
+    image[..., 2] = np.minimum(rng.integers(3000, 80000, (lines, width)),
+                               65535)
+    image[:, :margin] = 65535
+    image[:, -margin:] = 65535
+    return image
+
+
+def _walk_and_look(tmp_path, infrared, sliders):
+    """The sheet's walk prescan and its look at the exposure the sheet
+    decided, for `_film_between_clear_margins`, read as the sheet reads them:
+    ``(exposure, look, walk stats, look stats, the look's picture, taken)``.
+    Each with the rail fractions and dimming the session hands the sheet
+    (`session.pass_rail`, from the pass's own raw, reference and mask)."""
+    from rps7200 import contact
+    from rps7200.direct import DirectScanner
+    from rps7200.protocol import DEPTH_16
+    from rps7200.session import pass_rail
+
+    calibrated_entry(tmp_path, dpi=300, image=_film_between_clear_margins())
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    film = "negative"
+    walk, _ = s.prescan(resolution=300, film=film)
+    walked = pass_rail(s.last_pixels_raw, s.capture_record(), s.last_scan_meta)
+    assert walked is not None and walked[0].shape == walk.shape[:2] + (3,)
+    stats = contact.frame_stats(walk, rail=walked[0], headroom_scale=walked[1])
+    default = contact.default_scales([stats], film, infrared)
+    exposure = contact.scan_scales(default, contact.Common(**sliders), film,
+                                   infrared)
+    look = contact.look_scales(exposure)
+    base = s.get_gain_offset()
+    scales, record = DirectScanner.fixed_exposure_record(
+        look.scales, {"blue_gain": look.blue_gain, "limited": ["", "", ""]},
+        film=film, infrared=False, base_exposure=base.exposure,
+        base_gain=base.gain)
+    seen, _ = s.prescan(resolution=300, film=film, exposure_scale=tuple(scales),
+                        depth=DEPTH_16, metering=record)
+    looked = pass_rail(s.last_pixels_raw, s.capture_record(), s.last_scan_meta)
+    s.close()
+    assert looked is not None
+    measured = contact.frame_stats(seen, look.taken, rail=looked[0],
+                                   headroom_scale=looked[1])
+    return exposure, look, stats, measured, seen, (walked[1], looked[1])
+
+
+@pytest.mark.parametrize("sliders", [{}, {"overall": 1.0}])
+def test_the_sheets_prediction_and_the_look_agree_on_clipping_for_a_source_that_clips(
+        tmp_path, sliders):
+    """What the test above could not catch: its source never reaches the rail
+    and has no clear margin, so the correction never dims it. Here a good part
+    of blue is read at the sensor's rail and the margins outside the metering
+    slice make the correction dim the whole pass to 0.75 -- so the film's rail
+    pixels sit at three quarters of the corrected picture, and the sheet, which
+    asked whether a pixel was past 0.999 *there*, found 0.5% of blue clipped
+    in the look where it was 57%, and called a frame "none over" that the
+    walk's prediction had called over (demo tour, 2026-12-04).
+
+    Judged on the rail fractions the walk's prediction and the look, which
+    measures it, say the same: over, with the same share of blue."""
+    from rps7200 import contact
+
+    exposure, look, walk, measured, seen, (walk_dim, look_dim) = _walk_and_look(
+        tmp_path, True, sliders)
+    assert walk_dim < 0.8 and look_dim < 0.8, "both passes are dimmed"
+    assert not any(look.capped)
+    assert measured.source_clipped[2] > 0.3, "a good part of blue is at the rail"
+    predicted, found = contact.judge(walk, exposure), contact.judge(measured,
+                                                                    exposure)
+    assert predicted.over and found.over
+    for c in range(3):
+        assert predicted.clipped[c] == pytest.approx(found.clipped[c], abs=0.03), c
+    # at the exposure it was taken at the look is its own measurement: what it
+    # holds at the rail is what clips, and its reason says no more than that
+    assert found.clipped[2] == pytest.approx(measured.source_clipped[2], abs=1e-9)
+    blue = next(r for r in found.reasons if "% of blue" in r)
+    assert "already at the rail where it was read)" in blue
+    assert "prescan again" not in blue
+    # while the walk's, at an exposure it was not read at, says where to look
+    assert any("prescan again to see" in r for r in predicted.reasons)
+    # the corrected picture's own 0.999 saw almost none of it, in the look and
+    # in the walk alike, where the rail fractions see what the sensor clipped
+    blind = contact.frame_stats(seen, look.taken)
+    assert blind.clipped(2, 1.0) < 0.02 < measured.clipped(2, 1.0) / 20
+
+
+def test_a_walk_prescan_at_the_rail_is_over_at_a_lower_exposure_until_a_look_clears_it(
+        tmp_path):
+    """Read at the sensor's rail, a sample says only that it was at least that
+    bright, so the sheet keeps it clipped at an exposure below the one it was
+    read at (Stefan's call, 2026-12-04) -- and says to prescan again, because
+    that is what shows what it was. Without infrared blue is scanned a good
+    way under the walk's exposure: the walk holds the frame over, and the look
+    at that exposure finds nothing at the rail."""
+    from rps7200 import contact
+
+    exposure, look, walk, measured, _seen, _dim = _walk_and_look(
+        tmp_path, False, {})
+    assert exposure.response[2] < 0.8, "blue is taken under the walk's"
+    predicted, found = contact.judge(walk, exposure), contact.judge(measured,
+                                                                    exposure)
+    assert predicted.over and walk.source_clipped[2] > 0.15
+    assert predicted.clipped[2] == pytest.approx(walk.source_clipped[2],
+                                                 abs=1e-12)
+    assert any("already at the rail where it was read: prescan again to see)"
+               in r for r in predicted.reasons)
+    assert not found.over and found.clipped[2] == 0.0

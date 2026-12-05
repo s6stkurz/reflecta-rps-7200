@@ -429,3 +429,82 @@ def test_the_registration_margin_never_takes_a_look_for_a_hold_or_a_prescan(
     found = margin.stored_holds(root, tmp_path / "rolls")
     flat = repr(found)
     assert entries["look prescan"].name not in flat
+
+
+# -- where a pass stood against the sensor's rail ----------------------------
+
+
+def _filed(events):
+    """The entry each result was filed as, by its sequence number."""
+    return {e.done: e.text for e in events if e.kind == "filed"}
+
+
+def test_a_walks_prescans_and_a_look_carry_where_they_stood_against_the_rail(
+        tmp_path, monkeypatch):
+    """The contact sheet judges clipping by the sensor's rail, which the
+    corrected picture cannot say once the correction has dimmed it. The
+    session hands the sheet each prescan's rail fractions and the dimming
+    beside its picture, from the pass's own raw, reference and mask -- the
+    same two things `library.rail_of` makes of the entry it filed."""
+    s, _scanner, _dev = session_on(tmp_path, monkeypatch)
+    out = tmp_path / "rolls" / "r"
+    s.start()
+    s.submit(Roll(dry_run=True, frames=3, start_at=1, prescan_resolution=300,
+                  film="negative", infrared=True, meter="none", out=str(out)))
+    events = finish(s)
+    assert [e.text for e in events if e.kind == "failed"] == []
+    walked_results = [e.result for e in events if e.kind == "result"
+                      and e.result.kind == "prescan" and e.result.number]
+    assert len(walked_results) == 3
+    filed = _filed(events)
+    for result in walked_results:
+        assert result.rail is not None
+        assert result.rail.shape == result.image.shape[:2] + (3,)
+        assert result.rail.dtype == np.float32
+        assert 0.0 < result.headroom_scale <= 1.0
+        rail, scale = library.rail_of(filed[result.seq])
+        assert np.array_equal(result.rail, rail)
+        assert result.headroom_scale == pytest.approx(scale, abs=1e-9)
+    # and a look of the same strip does too, as its own entry says
+    walk_id = json.loads((out / "survey.json").read_text())["walk_id"]
+    events, _dev, _scanner = run_look(tmp_path, monkeypatch,
+                                      look_job(out, walk_id, numbers=(1, 2)))
+    assert [e.text for e in events if e.kind == "failed"] == []
+    looks = [e.result for e in events if e.kind == "result"
+             and e.result.kind == "look"]
+    assert [r.number for r in looks] == [1, 2]
+    filed = _filed(events)
+    for result in looks:
+        assert result.rail is not None
+        assert result.rail.shape == result.image.shape[:2] + (3,)
+        rail, scale = library.rail_of(filed[result.seq])
+        assert np.array_equal(result.rail, rail)
+        assert result.headroom_scale == pytest.approx(scale, abs=1e-9)
+
+
+def test_a_pass_with_no_raw_or_no_reference_hands_over_no_rail():
+    """Nothing is made up for a pass the rail cannot be read from: the sheet
+    then judges it on its corrected picture, and says so."""
+    from rps7200.shading import ShadingReference
+
+    reference = ShadingReference(
+        ref={c: np.full(8, 40000.0) for c in range(3)},
+        mean={c: 40000.0 for c in range(3)}, pixels_per_line=8)
+    raw = np.full((4, 8, 3), 65535, dtype=np.uint16)
+    report = {"headroom_scale": 0.8}
+    got = session.pass_rail(raw, {"reference": reference, "ccd_mask": None},
+                            {"shading": report})
+    assert got is not None and got[1] == 0.8 and (got[0] == 1.0).all()
+    assert session.pass_rail(None, {"reference": reference}, {"shading": report}) is None
+    assert session.pass_rail(raw, {"reference": None}, {"shading": report}) is None
+    assert session.pass_rail(raw, {}, {"shading": report}) is None
+    assert session.pass_rail(raw, None, {"shading": report}) is None
+    # a pass that was not corrected has no dimming to undo and no rail to read
+    assert session.pass_rail(raw, {"reference": reference}, {"shading": None}) is None
+    assert session.pass_rail(raw, {"reference": reference}, {}) is None
+    # a float picture is no raw read
+    assert session.pass_rail(raw.astype(np.float32), {"reference": reference},
+                             {"shading": report}) is None
+    # a dimming outside what a correction can apply is taken for none
+    assert session.pass_rail(raw, {"reference": reference},
+                             {"shading": {"headroom_scale": 7.0}})[1] == 1.0

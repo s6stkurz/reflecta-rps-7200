@@ -6423,6 +6423,10 @@ class ScannerGui:
             else self.root,
         ):
             return False
+        if exposure is not None:
+            # Kept with the rest of the window's account of the run, so a log
+            # read afterwards says what the roll was.
+            self._say(contact.BETA_ROLL)
         # A sheet opened from outside this session's rolls is scanned into a
         # folder here, and its walk goes with it, as a walk added to it does.
         # Without it the roll here held the frames and approved.json and no
@@ -6547,11 +6551,35 @@ class ScannerGui:
                       f"be read: {exc}")
             return None
         said = (record.get("extra") or {}).get("look")
-        look = sheet_look(image, said, number=number, entry=Path(entry))
+        # Where the pass stood against the sensor's rail, read from its raw as
+        # filed: which the sheet judges clipping by. A look whose raw cannot be
+        # had is judged on its corrected picture, and says so.
+        rail, scale = self._rail_of_entry(number, entry)
+        # The dimming this very picture was made with, where `corrected` has
+        # just said it, rather than the one recorded the day it was taken.
+        scale = (record.get("shading_report") or {}).get("headroom_scale",
+                                                         scale)
+        look = sheet_look(image, said, number=number, entry=Path(entry),
+                          rail=rail, headroom_scale=scale)
         if look is None:
             self._say(f"look of frame {number} ({Path(entry).name}) does not "
                       "say what it was taken at; not used")
         return look
+
+    def _rail_of_entry(self, number: int, entry) -> tuple[np.ndarray | None,
+                                                          float]:
+        """What `library.rail_of` makes of a filed pass -- its rail fractions
+        and the dimming of its correction -- or ``(None, 1.0)`` where it
+        holds no raw to make them from, or cannot be read: said, and the
+        frame is then judged on its corrected picture."""
+        try:
+            found = library.rail_of(entry)
+        except (OSError, ValueError, KeyError) as exc:
+            self._say(f"frame {number}: {Path(entry).name}'s raw could not be "
+                      f"read for the rail ({exc}); clipping is judged on its "
+                      "corrected picture")
+            return None, 1.0
+        return found if found is not None else (None, 1.0)
 
     def _looks_now(self) -> dict[int, SheetLook]:
         """The looks of the walk the sheet shows: those this session took
@@ -6591,8 +6619,10 @@ class ScannerGui:
             self._say(f"a look of frame {result.number} arrived for a walk "
                       "this sheet does not show; not used")
             return
+        rail, scale = rail_read(result)
         look = sheet_look(result.image, said, number=int(result.number),
-                          seq=int(result.seq))
+                          seq=int(result.seq), rail=rail,
+                          headroom_scale=scale)
         if look is None:
             self._say(f"the look of frame {result.number} does not say what "
                       "it was taken at; not used")
@@ -6727,9 +6757,13 @@ class ScannerGui:
             "the transport, on this strip."
             + (f"\n\nNot taken (no picture walked there): "
                f"{places_said(strip, blank)}." if blank else "")
+            + f"\n\n{contact.BETA_LOOK}"
             + "\n\nStart?",
             parent=over or self.root):
             return False
+        # Kept with the rest of the window's account of the run, so a log
+        # read afterwards says what the run was.
+        self._say(contact.BETA_LOOK)
         self._hand_over(Look(
             out=str(folder), numbers=tuple(wanted),
             exposure_scale=tuple(exposure["scales"]),
@@ -10513,16 +10547,20 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             f"{'was' if len(stale) == 1 else 'were'} walked again after "
             f"{'its' if len(stale) == 1 else 'their'} position was set: the "
             "position is dropped, the turn is kept")
+    # The entry each walked frame's own prescan was filed as: what its raw
+    # and reference are read from for the rail, apart from the references
+    # approved.json names, which are for the hold.
+    own_entries: dict[int, Path] = {}
     if library_root is not None:
         approved_ones = {}
         for number, named in entries.items():
             found = Path(library_root) / PureWindowsPath(str(named)).name
             if (found / "scan.json").is_file():
                 approved_ones[number] = found
-        entries = {**walked_prescan_entries(
+        own_entries = walked_prescan_entries(
             folder, [(n, r) for n, _p, r in walked], library_root,
-            walk=manifest, roll=progress),
-            **approved_ones}
+            walk=manifest, roll=progress)
+        entries = {**own_entries, **approved_ones}
     stood_in: dict[int, str] = {}
     for number, path, record in walked:
         # Each file on its own: one that cannot be read, or is no longer
@@ -10538,6 +10576,7 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             continue
         if number in stood_in and library_root is not None:
             entries[number] = Path(library_root) / stood_in[number]
+            own_entries[number] = entries[number]
         # Each file as it was written. A walk that added to another may have
         # been made after "rotate all", or turned in the window while it ran,
         # so its frames need not share the manifest's pair; a record from
@@ -10549,6 +10588,22 @@ def read_survey(folder, say=None, library_root=None) -> dict:
         rolled = (shown_number(strip, number,
                                given if isinstance(given, int) else 0)
                   if strip is not None else None)
+        # Where the pass stood against the sensor's rail, read from its entry's
+        # raw: what the sheet judges clipping by. A frame with none -- no
+        # entry, none whose raw holds, one that cannot be read -- is judged
+        # on its corrected picture, and its caption says so.
+        rail, scale = None, 1.0
+        if number in own_entries:
+            try:
+                found = library.rail_of(own_entries[number])
+            except (OSError, ValueError, KeyError) as exc:
+                found = None
+                if say is not None:
+                    say(f"frame {number}: {own_entries[number].name}'s raw "
+                        f"could not be read for the rail ({exc}); clipping "
+                        "is judged on its corrected picture")
+            if found is not None and found[0].shape[:2] == image.shape[:2]:
+                rail, scale = found
         result = Result(
             seq=next(_REOPENED_SEQ),         # see `_REOPENED_SEQ`
             kind="prescan",
@@ -10562,6 +10617,8 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             position=record.get("transport_position"),
             number=number,
             roll_number=rolled or 0,
+            rail=rail,
+            headroom_scale=scale,
         )
         result.hidden = False
         result.supersedes = None
@@ -15511,6 +15568,9 @@ COMMON_STEP = 1.0 / 12.0
 COMMON_REDRAW_MS = 30
 #: The ink a marked frame's reasons are written in, the sheet's own red.
 MARK_INK = "#c0392b"
+#: The ink the common exposure's "beta" is written in: amber, so it reads as
+#: a caution and not as a mark on a frame (`contact.BETA_NOTE`).
+BETA_INK = "#b9770e"
 
 
 def snap_stops(value, limit: float) -> float:
@@ -15662,11 +15722,13 @@ def exposure_block(exposure: dict, film, infrared) -> dict:
 
 def exposure_note(exposure) -> str:
     """What the dialog says of a roll scanned at the sheet's exposure: every
-    frame at it, with the counts and what limited them, and that nothing is
-    metered. Nothing where the switch is off."""
+    frame at it, with the counts and what limited them, that nothing is
+    metered, and that it is beta (`contact.BETA_ROLL`). Nothing where the
+    switch is off."""
     if exposure is None:
         return ""
-    return f"\n\nExposure: {exposure['said']}, not metered."
+    return (f"\n\nExposure: {exposure['said']}, not metered."
+            f"\n\n{contact.BETA_ROLL}")
 
 
 def print_hint(film: str) -> str:
@@ -15693,27 +15755,55 @@ class SheetLook:
     what was sent. ``seq`` ties it to the result it came as (the "filed" event
     gives ``entry``), ``entry`` is its library entry once there is one.
 
+    ``rail`` and ``headroom_scale`` are where the pass stood against the
+    sensor's rail and by how much its correction dimmed the picture
+    (`contact.rail_fractions`; `session.pass_rail`, `library.rail_of`): what
+    the sheet judges clipping by. None, and 1.0, where the look has no raw
+    behind it -- it is then judged on the corrected picture.
+
     A plain class: this module is loaded by path in the tests, where a
     dataclass cannot find its module to read its annotations in.
     """
 
     def __init__(self, number: int, image: np.ndarray,
                  taken: tuple[float, float, float], scales: tuple[float, ...],
-                 seq: int = 0, entry: Path | None = None) -> None:
+                 seq: int = 0, entry: Path | None = None,
+                 rail: np.ndarray | None = None,
+                 headroom_scale: float = 1.0) -> None:
         self.number = number
         self.image = image
         self.taken = taken
         self.scales = scales
         self.seq = seq
         self.entry = entry
+        self.rail = rail
+        self.headroom_scale = headroom_scale
+
+
+def rail_read(held) -> tuple[np.ndarray | None, float]:
+    """The rail fractions a picture's holder carries and the dimming of its
+    correction -- ``(rail, headroom_scale)`` -- from a result or a look, which
+    both keep them beside ``image``; ``(None, 1.0)`` where there are none, or
+    where they are not this picture's (another shape: never matched to a
+    picture they are not of)."""
+    image = getattr(held, "image", None)
+    rail = getattr(held, "rail", None)
+    if (image is None or rail is None or np.ndim(rail) != 3
+            or np.shape(rail)[:2] != np.shape(image)[:2]):
+        return None, 1.0
+    scale = getattr(held, "headroom_scale", 1.0)
+    return rail, float(scale if isinstance(scale, (int, float))
+                       and 0.0 < scale <= 1.0 else 1.0)
 
 
 def sheet_look(image, said, *, number: int, seq: int = 0,
-               entry: Path | None = None) -> SheetLook | None:
+               entry: Path | None = None, rail: np.ndarray | None = None,
+               headroom_scale: float = 1.0) -> SheetLook | None:
     """A look from its picture and the record it carries (``extra.look``: the
     walk, ``taken_scales``, ``exposure_scale``), or None where the record
     does not say what the picture was taken at -- which no frame is judged
-    on, since a picture whose exposure is unknown is no measurement."""
+    on, since a picture whose exposure is unknown is no measurement. ``rail``
+    and ``headroom_scale`` are `SheetLook`'s."""
     if image is None or not isinstance(said, dict):
         return None
     try:
@@ -15723,7 +15813,8 @@ def sheet_look(image, said, *, number: int, seq: int = 0,
         return None
     if len(taken) != 3 or min(taken) <= 0:
         return None
-    return SheetLook(int(number), image, taken, scales, int(seq), entry)
+    return SheetLook(int(number), image, taken, scales, int(seq), entry,
+                     rail, headroom_scale)
 
 
 def look_exposure_said(look: contact.LookExposure) -> str:
@@ -15921,9 +16012,11 @@ class _ContactSheet:
         self._look_stats: dict[int, tuple[int, contact.FrameStats]] = {}
         #: Each frame's picture at cell size as fractions of the base
         #: exposure, by number, with what it was made from ``(image id,
-        #: turn, mirror)``: made once, and again only when the frame is
-        #: turned (`_base_of`).
-        self._bases: dict[int, tuple[tuple, np.ndarray]] = {}
+        #: turn, mirror)`` and the frame's rail fractions at the same size
+        #: (`contact.CellRail`, None where it has none): made once, and
+        #: again only when the frame is turned (`_base_of`).
+        self._bases: dict[int, tuple[tuple, np.ndarray,
+                                     contact.CellRail | None]] = {}
         #: What the default, the frozen cuts and the exposure were last
         #: derived for -- rule, film, infrared, the frames read -- so a
         #: slider move re-derives the exposure and the verdicts only.
@@ -16243,11 +16336,21 @@ class _ContactSheet:
         ttk.Checkbutton(self._common_row, text="meter all frames the same",
                         variable=self.v_common,
                         command=self._common_toggled).pack(side="left")
+        # Beta (Stefan's call, 2026-12-05): beside the switch whether it is
+        # on or off, so it is never turned on without the word having been
+        # seen; what is rough about it is said in the panel (`l_beta`).
+        self.l_badge = ttk.Label(self._common_row, text=contact.BETA_BADGE,
+                                 foreground=BETA_INK, font=_font(11, bold=True))
+        self.l_badge.pack(side="left", padx=(6, 0))
         ttk.Label(self._common_row, foreground="#777",
                   text="  one exposure for the whole roll, chosen here; no "
                   "frame is metered").pack(side="left")
 
         panel = self.p_common = ttk.Frame(frame)
+        self.l_beta = ttk.Label(panel, text=contact.BETA_NOTE,
+                                foreground=BETA_INK, wraplength=900,
+                                justify="left")
+        self.l_beta.pack(anchor="w", pady=(4, 0))
         line = ttk.Frame(panel)
         line.pack(fill="x", pady=(4, 0))
         ttk.Label(line, text="default exposure").pack(side="left")
@@ -16333,12 +16436,15 @@ class _ContactSheet:
 
     def _stats_of(self, result) -> contact.FrameStats:
         """One prescan read once for exposure (`contact.frame_stats`), the
-        8-bit corrected picture taken at scale 1.0. Kept against the image
-        it was read from."""
+        8-bit corrected picture taken at scale 1.0, and where it stood against
+        the sensor's rail where the result carries that (`rail_read`). Kept
+        against the image it was read from."""
         held = self._stats.get(result.number)
         if held is None or held[0] != id(result.image):
+            rail, scale = rail_read(result)
             held = (id(result.image),
-                    contact.frame_stats(result.image, (1.0, 1.0, 1.0)))
+                    contact.frame_stats(result.image, (1.0, 1.0, 1.0),
+                                        rail=rail, headroom_scale=scale))
             self._stats[result.number] = held
         return held[1]
 
@@ -16350,7 +16456,10 @@ class _ContactSheet:
             return self._stats_of(result)
         held = self._look_stats.get(result.number)
         if held is None or held[0] != id(look.image):
-            held = (id(look.image), contact.frame_stats(look.image, look.taken))
+            rail, scale = rail_read(look)
+            held = (id(look.image),
+                    contact.frame_stats(look.image, look.taken, rail=rail,
+                                        headroom_scale=scale))
             self._look_stats[result.number] = held
         return held[1]
 
@@ -16401,6 +16510,13 @@ class _ContactSheet:
         exposure (`contact.to_base`): turned as the cell is turned, sampled as
         `_render` samples it, and made again only when the frame is turned
         or mirrored -- a slider never reads a prescan."""
+        return self._cell_of(result)[0]
+
+    def _cell_of(self, result) -> tuple[np.ndarray, contact.CellRail | None]:
+        """`_base_of`'s picture, and with it the frame's rail fractions at the
+        same size, turned and sampled as the picture is -- one sample of the
+        rail for each pixel drawn, so a pixel is red where *it* clips -- or
+        None where the frame has no raw behind it (`rail_read`)."""
         look = self.looks.get(result.number)
         key = (id(result.image), int(result.rotation) % 360,
                bool(result.flipped), id(look.image) if look else None)
@@ -16409,11 +16525,16 @@ class _ContactSheet:
             # A look is the same place turned the same way, taken at
             # another exposure: its pixels over what it was taken at are
             # the same fractions of the base exposure.
+            source = look if look else result
+            taken = look.taken if look else (1.0, 1.0, 1.0)
+            rail, scale = rail_read(source)
             held = (key, contact.to_base(
                 self._cell_pixels(result, look.image if look else None),
-                look.taken if look else (1.0, 1.0, 1.0)))
+                taken, headroom_scale=scale),
+                None if rail is None else contact.cell_rail(
+                    self._cell_pixels(result, rail), taken))
             self._bases[result.number] = held
-        return held[1]
+        return held[1], held[2]
 
     def _common_picture(self, result) -> np.ndarray | None:
         """The frame as the print at the roll's exposure -- the pixels the
@@ -16425,10 +16546,11 @@ class _ContactSheet:
             self._derive()
         if self.exposure is None or self._cuts is None:
             return None
+        base, rail = self._cell_of(result)
         return contact.render(
-            self._base_of(result), self.exposure, self._cuts,
+            base, self.exposure, self._cuts,
             invert=contact.print_sign(self.exposure.film) < 0,
-            verdict=self.verdicts.get(result.number))
+            verdict=self.verdicts.get(result.number), rail=rail)
 
     def _common_toggled(self) -> None:
         """The switch: every cell is drawn again, and the options below it
