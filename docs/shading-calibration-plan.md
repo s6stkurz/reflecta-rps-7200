@@ -85,6 +85,62 @@ re-decoding their stored raw bytes reproduces the stored pixels exactly.
   read has its even and odd columns physically offset by 4 scan lines, which
   is the "zigzag" a 7200 dpi scan showed before this.
 
+## The scan-path correction (2026-12-06, `fix/shading-left-band`)
+
+**The symptom.** Corrected scans carried a full-height line on the left: brighter
+in the negative, darker once inverted, +2.2-2.7% at CCD elements ~190-320.
+
+**What it is.** The reference is read at the far end of the carriage's travel,
+and every reference since 2026-12-03 has a ~2% dip there that a scan, which
+reads the same elements everywhere else, does not. Dividing by it puts the dip
+into every picture, upside down. Measured on an empty transport, so nothing of
+the film is in it:
+
+- it is in element space -- the same elements at 300, 600, 900, 1800 and 3600
+  dpi -- and constant down every row;
+- it is gain-type (proportional to exposure), so it is not the dark reference:
+  every what-if on the dark changed nothing, which is why the first lead, a
+  smooth shape in the stored dark's left third, was wrong;
+- it is as strong with the film out as with it in;
+- it fades only in the last ~0.3 mm of a pass, where the carriage nears the
+  calibration.
+
+**What was built.** `rps7200/scanpath.py`: a multiplier per element and per
+colour, measured from one 900 dpi RGB pass through an empty transport at the
+device's own exposure, smoothed to ~44 elements (the hill is ~130 wide; a
+column's pixel noise is not) and kept beside the reference as `scan_path.npz`.
+`ShadingReference.path` holds it, `apply_shading` divides by it, and the
+reference an entry stores embeds it so `library.corrected` reproduces the
+picture. The cache keeps the pure reduction, and `load_shading` attaches the
+file beside it -- so one measured after the cache was written reaches every
+session that reuses it, and every new calibration inherits it. The window's
+**Measure scan path ...** button asks for the film to be OUT (the one
+control that does; a calibration is the other way round), takes the pass as
+any other -- filed with its raw bytes, tagged `scan path` and `empty
+transport`, no copy delivered -- and keeps the correction only if the pass
+looks empty (it reads at least half of what the reference measured) and clear
+(no element departs by more than 8%).
+
+**Offline, before any of it was built.** The map from the 900 dpi empty pass,
+applied to the stored passes at every resolution and to film scans, took the
+local contrast of the line about 5x lower.
+
+**What it does not do.**
+
+- *The film's own shape.* With film in there is a separate shelf (about -2.5%
+  over the first ~45 columns) and a shallow bowl (-1 to -2% at the edges). It
+  belongs to the film and the light path through it, and an empty transport
+  has none, so this does not touch it. A clear-film flat was tried and failed
+  (ee79bf7, 5537b99).
+- *Infrared.* The plane is not covered: the measurement is RGB, because an
+  RGBI pass at the same exposure puts blue at the rail.
+- *The cause.* Something at the calibration end of the transport; unknown.
+  If it is cleaned away, the next calibration has no dip and the correction
+  over-corrects by the same ~2%, so the file records when it was measured and
+  the window says how long ago, beside the button.
+- *Passes at other resolutions* are corrected from a map built at 900 dpi: at
+  1800 and 3600 dpi about 0.5% is left, from its smoothing.
+
 ## Context
 
 Scans from this driver carry vertical colour stripes that CyberView's scans do not.

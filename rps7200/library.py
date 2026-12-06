@@ -1508,6 +1508,12 @@ def _loaded(path: Path | str, rebuild: bool
         record["reference"] = None
         record["rebuild_error"] = str(exc)
         return image, record
+    # The correction the entry was corrected with stays: it is not part of the
+    # reduction being tried again, and a rebuilt view without it would show
+    # the line the correction took out.
+    stored = record.get("reference")
+    if stored is not None and stored.path:
+        reference = reference.with_path(stored.path)
     record["reference"] = reference
     record["reference_rebuilt"] = str(folder)
     record.pop("reference_error", None)
@@ -4948,7 +4954,14 @@ def rebuild_reference(folder: Path | str) -> ShadingReference | None:
 
 
 def same_reference(a: ShadingReference, b: ShadingReference) -> bool:
-    """Whether two references would correct every pixel identically."""
+    """Whether two references are the same *reduction* of a calibration.
+
+    The scan-path correction (`ShadingReference.path`) is not part of it, and
+    must not be: it is attached after the reduction, so an entry's reference
+    carries one and the archive it came from never does, and a comparison that
+    counted it would call every new entry a changed reduction -- the false
+    alarm `reconstruct` once raised 26 times over.
+    """
     if (a.pixels_per_line != b.pixels_per_line or a.channels != b.channels
             or sorted(a.dark) != sorted(b.dark)):
         return False

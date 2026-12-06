@@ -1294,6 +1294,7 @@ class Tour:
         s = self.step
         s("the window opens", self._opens)
         s("calibration asks about the film", self._calibrate)
+        s("the scan-path measurement asks for the film out", self._scan_path)
         s("prescan and scan", self._prescan_and_scan)
         s("views and zoom", self._views)
         s("turn, mirror and save", self._turn_and_save)
@@ -1327,6 +1328,7 @@ class Tour:
                                for line in self.log_lines()), 60)
         have = {self.text(b) for b in self.buttons()}
         wanted = {"Calibrate", "Prescan", "Scan", "Scan roll", "Rolls ...",
+                  "Measure scan path ...",
                   "◀ prev slide", "next slide ▶", "◀ back", "forward ▶",
                   "+", "−", "1:1", "Fit", "invert", "RGB", "TIFF", "JPEG"}
         self.check(name, "every main control is there", wanted <= have,
@@ -1352,6 +1354,37 @@ class Tour:
         self.check(name, "the calibration finishes", self.idle(120))
         self.check(name, "the window calls itself calibrated",
                    bool(self.app.calibrated), self.log_lines()[-1])
+
+    def _scan_path(self) -> None:
+        """The button for the once-a-month measurement: it asks for the
+        transport to be empty, starts nothing without the tick, and in the
+        demo -- whose pictures are stored film -- the stand-in refuses it."""
+        name = "the scan-path measurement asks for the film out"
+        # Whatever the folder beside the demo's reference holds: the line is
+        # there, and the measurement below must leave it as it was.
+        before = self.app.v_scan_path.get()
+        self.check(name, "a line says when it was last measured",
+                   before.startswith("scan-path correction"), before)
+        self.press("Measure scan path ...")
+        prompt = self.top("Measure scan path")
+        self.press("Measure now", prompt)
+        self.settle(3)
+        self.check(name, "Measure now without the tick is refused",
+                   prompt.winfo_exists() and any(
+                       "Nothing started" in t for t in self.labels(prompt)))
+        self.press("The transport is empty -- the film is out", prompt)
+        self.press("Measure now", prompt)
+        self.check(name, "the job ends", self.idle(60))
+        self.check(name, "the stand-in says it has no empty transport",
+                   any("no empty transport" in line
+                       for line in self.log_lines()),
+                   (self.log_lines() or [""])[-1])
+        self.check(name, "and the question has closed",
+                   not any("Measure scan path" in t.title()
+                           for t in self.toplevels()))
+        self.check(name, "and nothing was kept",
+                   self.app.v_scan_path.get() == before,
+                   self.app.v_scan_path.get())
 
     def _prescan_and_scan(self) -> None:
         name = "prescan and scan"

@@ -31,7 +31,7 @@ and sanei_pieusb_correct_shading (pieusb_specific.c:1207).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -64,6 +64,18 @@ class ShadingReference:
 
     ``pixels_per_line`` is the CCD-native width it was read at, kept so a
     reference cannot be applied to a pass the device sized differently.
+
+    ``path`` is the scan-path correction (`rps7200/scanpath.py`), per channel
+    and per CCD element, 1.0 where there is none: what a scan through an
+    *empty* transport reads, over what this reference predicted. Every
+    reference since 2026-12-03 has read about 2% too little light at elements
+    ~190-320 -- the calibration reads at the far end of the carriage's travel --
+    and every scan came out 2.4% too bright there: a full-height line on the
+    left of the picture. It is empty (no correction) in a reference that was not
+    given one, which is every reference from before this field, and in the
+    cache: a cache holds the reduction and nothing else, and the correction is
+    attached when it is loaded. A library entry's reference carries the one that
+    corrected it, so a view of that entry years on is the same.
     """
 
     ref: dict[int, np.ndarray]
@@ -71,6 +83,16 @@ class ShadingReference:
     pixels_per_line: int
     dark: dict[int, np.ndarray] = field(default_factory=dict)
     dark_mean: dict[int, float] = field(default_factory=dict)
+    path: dict[int, np.ndarray] = field(default_factory=dict)
+
+    def with_path(self, path: dict[int, np.ndarray]) -> "ShadingReference":
+        """This reference with ``path`` as its scan-path correction."""
+        return replace(self, path={c: np.asarray(v, dtype=np.float64)
+                                   for c, v in path.items()})
+
+    def without_path(self) -> "ShadingReference":
+        """The same reduction, no scan-path correction: what a cache keeps."""
+        return replace(self, path={}) if self.path else self
 
     @property
     def channels(self) -> list[int]:
@@ -99,6 +121,12 @@ class ShadingReference:
         for c in sorted(self.dark):
             arrays[f"dark{c}"] = self.dark[c]
             arrays[f"darkmean{c}"] = np.float64(self.dark_mean[c])
+        # Only where there is one: a reference without it is the file it
+        # always was, key for key.
+        if self.path:
+            arrays["path_channels"] = np.array(sorted(self.path), dtype=np.int64)
+            for c in sorted(self.path):
+                arrays[f"path{c}"] = self.path[c]
         (np.savez_compressed if compress else np.savez)(path, **arrays)
 
     @classmethod
@@ -108,12 +136,16 @@ class ShadingReference:
             dark_channels = (
                 [int(c) for c in z["dark_channels"]] if "dark_channels" in z else []
             )
+            path_channels = (
+                [int(c) for c in z["path_channels"]] if "path_channels" in z else []
+            )
             return cls(
                 ref={c: z[f"ref{c}"] for c in channels},
                 mean={c: float(z[f"mean{c}"]) for c in channels},
                 pixels_per_line=int(z["pixels_per_line"]),
                 dark={c: z[f"dark{c}"] for c in dark_channels},
                 dark_mean={c: float(z[f"darkmean{c}"]) for c in dark_channels},
+                path={c: z[f"path{c}"] for c in path_channels},
             )
 
 
@@ -262,6 +294,9 @@ def apply_shading(
         "columns": int(loc.size), "width": w, "clipped": 0, "uncorrected": 0,
         "clipped_per_channel": [0] * nc,
         "two_point": int(reference.two_point),
+        # Whether the reference carried a scan-path correction, so an entry
+        # says which correction it had: see `ShadingReference.path`.
+        "scan_path": int(bool(reference.path)),
         "headroom_scale": 1.0,
     }
 
@@ -274,10 +309,17 @@ def apply_shading(
             mean = reference.mean[c] * depth_scale
             span = light - dark
             gain = np.where(span > 0, (mean - dark_mean) / np.where(span > 0, span, 1.0), 1.0)
-            return (image[:, : loc.size, c].astype(np.float64) - dark) * gain
-        mean = reference.mean[c] * depth_scale
-        gain = np.where(light > 0, mean / np.where(light > 0, light, 1.0), 1.0)
-        return image[:, : loc.size, c].astype(np.float64) * gain
+            vals = (image[:, : loc.size, c].astype(np.float64) - dark) * gain
+        else:
+            mean = reference.mean[c] * depth_scale
+            gain = np.where(light > 0, mean / np.where(light > 0, light, 1.0), 1.0)
+            vals = image[:, : loc.size, c].astype(np.float64) * gain
+        # What the reference misjudged about the light a scan sees: a
+        # multiplier per element, measured through an empty transport.
+        factor = reference.path.get(c)
+        if factor is not None:
+            vals /= factor[loc]
+        return vals
 
     present = [c for c in range(nc) if c in reference.ref]
     report["uncorrected"] = nc - len(present)

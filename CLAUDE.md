@@ -86,21 +86,27 @@ megapixels -- swapped where `rps7200.demo` reads it, so nothing else sees it;
 a test of the sizing itself is marked `real_pass_shapes`, and one whose
 stored pictures have real widths sets rows with `pass_shapes`.
 
-### The last step of every change: the demo-gui-tester agent
+### The last step of a big change to the window: the demo-gui-tester agent
 
-**When a change is otherwise finished, run the `demo-gui-tester` agent, and
-run it last.** It opens the demo window through `tools/gui_tour.py` (never
+**Run the `demo-gui-tester` agent only when something big changes in the
+GUI** -- a new window or panel, a reworked flow, a change to what the window
+shows or how it draws a picture. Not for every change: `make all` is the
+check for everything else, a small addition to the window included (Stefan's
+call, 2026-12-06). When in doubt, say what changed in the window and let him
+say whether the tour is worth its two minutes.
+
+It opens the demo window through `tools/gui_tour.py` (never
 the scanner) and presses every control. It judges every frame the window
 shows: bit-true to its stored source, no band at an edge, fit and zoom
 showing the same pass, and no more at the rail than the source had. It
 reports WORKS, WORKS WITH WARNINGS or BROKEN.
 
-**Last means last.** It runs after `make all`, after `reconstruct` and the
-comparison files, and after the docs are written. Nothing is edited after it.
-If its report leads to any change at all (a fix, a test, a comment), the
-change is not finished, and the agent runs again once it is. A report from
-before the final edit says nothing about what is being handed over.
-Committing the tree it tested is fine.
+**Last means last, when it is run.** It runs after `make all`, after
+`reconstruct` and the comparison files, and after the docs are written.
+Nothing is edited after it. If its report leads to any change at all (a fix,
+a test, a comment), the change is not finished, and the agent runs again once
+it is. A report from before the final edit says nothing about what is being
+handed over. Committing the tree it tested is fine.
 
 Its verdict and findings go to Stefan with the change. The same tour runs
 by hand as `uv run python tools/gui_tour.py`, in about two minutes, and
@@ -1111,6 +1117,22 @@ It needs a power cycle afterwards, so avoid these:
   measure, may reverse once in a frame, a Stop no longer cuts it short, and
   looks the old search reach or off-axis gate refused now get moves). The
   comment above it keeps every revision's reason.
+- **The reference has a hill the scan does not, and `scan_path.npz` takes it
+  out** (2026-12-06). Every reference since 2026-12-03 reads ~2% too little at
+  CCD elements ~190-320 -- it is taken at the far end of the carriage's travel
+  -- and a scan does not, so corrected pictures carried a full-height line on
+  the left (+2.4% in the negative). It is gain-type, not the dark; in element
+  space; the same at every resolution; and as strong with the film out.
+  `rps7200/scanpath.py` measures it from one 900 dpi RGB pass through an
+  **empty** transport and keeps it beside the reference
+  (`ShadingReference.path`, divided in `apply_shading`, named in
+  `extra.shading_origin.scan_path`); the window's **Measure scan path ...**
+  does it, once a month or after cleaning the scanner -- the one job that asks
+  for the film OUT, so **ask Stefan first**, as for any scanner run. Not
+  covered: infrared, and the film's own shelf and bowl (-2.5% over ~45
+  columns, -1 to -2% at the edges). The cause is unknown and the correction
+  goes stale if it is removed. **Beta in the sense that the button has not
+  been pressed on the scanner**; describe it so.
 - **There is no vignette, and no vignette correction should be added.** Measured
   2026-08-30 by rotating an IT8 through all four insertions plus an empty-transport
   flat; see `docs/vignette-plan.md`. The ~39% falloff across the frame is real but

@@ -246,6 +246,40 @@ screen at Tk scaling 1.33.
   divider takes; on a theme whose divider is thinner the drag test skips and
   `_restore_sashes` and the resize test are what hold.
 
+### Left open by the scan-path correction, 2026-12-06 (`fix/shading-left-band`)
+
+The correction is in `rps7200/scanpath.py` and the window's **Measure scan
+path ...** button (`docs/shading-calibration-plan.md`). Proved offline on the
+stored empty-transport passes; the button has **not been pressed on the
+scanner**, so its first run is an "ask Stefan first" run: film out, about
+40-70 s at 900 dpi, one RGB pass.
+
+- **The cause is unknown.** Every reference since 2026-12-03 has the dip at
+  elements ~190-320; whether the ones before it do was not checked, and what
+  changed in the transport around then has not been found. A cause found and removed
+  makes the stored correction over-correct by ~2% until it is measured again
+  (or the file beside the reference is deleted). Nothing detects that: a guard
+  that compares a new calibration against the correction in force is not built.
+- **Entries filed before it carry no correction**, and `library.corrected`
+  reproduces what they were corrected with. Applying it to them is a decision
+  per reference -- a reference with no dip must not be given one -- and there
+  is no tool for it.
+- **Film's own shelf and bowl are not corrected** (about -2.5% over the first
+  ~45 columns, -1 to -2% at the edges, with film in). It sits on the light path
+  through the film; an empty transport cannot measure it.
+- **Infrared is not covered.** Measuring it wants an RGBI pass at an exposure
+  that keeps blue off the rail on an empty transport.
+- **A 900 dpi map leaves ~0.5% at 1800 and 3600 dpi** (its smoothing, ~44
+  elements). A map built at 3600 dpi would take longer and has not been tried.
+- **The correction does not name the library entry it was measured from**
+  (`ScanPath.source` is the pass's label): the pass is filed on the writer's
+  thread after the job, so its id is not known where the file is written. It
+  is findable by its tags `scan path` and `empty transport`.
+- **The demo cannot run the happy path.** Its pictures are stored film, so
+  the stand-in refuses (`DemoScanner.scan_path_blocker`) and the tour checks
+  the refusal. The measurement itself is tested with a synthetic sensor
+  (`tests/test_scanpath.py`, `tests/test_scanpath_job.py`).
+
 ### Found by the demo-gui-tester, 2026-09-30
 
 Left open when `fix/gui-tour-findings` was merged. Each was seen in the demo

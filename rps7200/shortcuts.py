@@ -172,6 +172,7 @@ ACTIONS: tuple[Action, ...] = (
 #: instead that each goes through `_confirm_then`.
 NEVER_BOUND = (
     "on_calibrate", "ask_to_calibrate",
+    "on_measure_scan_path", "ask_to_measure_scan_path",
     "on_move_frames", "on_nudge", "on_abort", "on_scan_chosen",
 )
 
