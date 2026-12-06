@@ -44,7 +44,7 @@ import tkinter as tk
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
-from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
+from tkinter import font as tkfont, ttk
 
 import numpy as np
 
@@ -82,7 +82,7 @@ from rps7200.framing import (                              # noqa: E402
     units_of,
     units_per_column,
 )
-from tools import frame_edges                             # noqa: E402
+from tools import frame_edges, windowing                  # noqa: E402
 from rps7200.library import FilmNotes                     # noqa: E402
 from rps7200.mono import (                                 # noqa: E402
     MONO_AVERAGE,
@@ -193,6 +193,16 @@ from rps7200.session import (                              # noqa: E402
     wanted_frames,  # noqa: F401
     write_manifest,
 )
+
+
+#: The dialog modules, each opening its dialogs over the window the operator
+#: is working in -- the contact sheet's question over the sheet, not over the
+#: main window behind it -- unless a call names a parent. Everything else is
+#: the module's own (``messagebox.YES``), and a test that replaces
+#: ``messagebox.showinfo`` replaces it here (`windowing.Parented`).
+messagebox = windowing.messagebox
+filedialog = windowing.filedialog
+simpledialog = windowing.simpledialog
 
 #: Resolutions this scanner has actually been driven at, plus the optical
 #: maximum it reports for itself.
@@ -875,6 +885,7 @@ class ScannerGui:
         # the film with the roll's first "transport" event.
         self._roll_seeking = False
 
+        windowing.Main.root = root
         root.title("Reflecta RPS 7200" + ("  --  demo" if demo else ""))
         root.geometry(_fits(root, self.remembered["window"].get("geometry"))
                       or _geometry(1280, 860))
@@ -1032,7 +1043,7 @@ class ScannerGui:
     # -- layout ------------------------------------------------------------
 
     def _build(self) -> None:
-        head = ttk.Frame(self.root, padding=(10, 6))
+        head = self._head = ttk.Frame(self.root, padding=(10, 6))
         head.pack(fill="x")
         ttk.Button(head, text="About the scanner",
                    command=self.on_about).pack(side="left")
@@ -1078,6 +1089,18 @@ class ScannerGui:
         self._build_film(left)
         self._build_output(left)
         self._build_preview(right)
+        # Every pane has a least it may be, and the window a smallest that
+        # holds them all: a divider could be dragged until the filmstrip or
+        # the log was nothing, a window made small shared its loss out down
+        # to the same, and at its old 900 x 600 the toolbar was half its
+        # height and the caption was gone (Stefan, 2026-12-05).
+        self._limits = (
+            windowing.PaneLimits(outer, [self._left_least, self._right_least]),
+            windowing.PaneLimits(right, [self._preview_least,
+                                         self._strip_least,
+                                         self._bottom_least]))
+        self._least: tuple[int, int] | None = None
+        self.root.bind("<Configure>", self._root_resized, add="+")
 
         # Last, so every control in the column already exists and gets its own
         # binding rather than relying on the event finding its way up.
@@ -1096,6 +1119,100 @@ class ScannerGui:
             precise=lambda dx, dy: _scroll_pixels(canvas, 0, dy),
             deep=False,
         )
+
+    # -- the least a pane may be, and the smallest the window may be -------
+
+    def _left_least(self) -> int:
+        """The control column as wide as its controls ask, and its scrollbar:
+        any narrower and the right of each control is cut off, and the column
+        only scrolls down."""
+        return (max(self._column[1].winfo_reqwidth(), _px(262))
+                + self._column_bar.winfo_reqwidth())
+
+    def _right_least(self) -> int:
+        """The picture's side as wide as its toolbar asks, and as the
+        pointer's readout and a line of caption beside it."""
+        return max(self._preview_bar.winfo_reqwidth(),
+                   self._readout.winfo_reqwidth() + _px(240), _px(480))
+
+    def _preview_least(self) -> int:
+        """The picture, with its toolbar and caption whole under it and a
+        strip of picture above them."""
+        return (self._preview_bar.winfo_reqheight()
+                + self._preview_notes.winfo_reqheight() + _px(140))
+
+    def _wrap_caption(self, _event: tk.Event | None = None) -> None:
+        """Wrap the caption to the width the readout leaves it.
+
+        Told whenever the line is given a size. Its height then follows the
+        caption's -- one row or several -- and that is part of what the
+        picture's pane may least be, so `_notes_changed` says the window's
+        smallest again once the line has settled."""
+        try:
+            room = (self._preview_notes.winfo_width()
+                    - self._readout.winfo_reqwidth() - _px(18))
+            wanted = max(_px(160), room - windowing.Wrapped.INSET)
+            if int(self._caption.cget("wraplength") or 0) != wanted:
+                self._caption.configure(wraplength=wanted)
+            if not self._notes_pending:
+                self._notes_pending = True
+                self.root.after_idle(self._notes_changed)
+        except tk.TclError:
+            pass
+
+    def _notes_changed(self) -> None:
+        """A caption of another height moves what the picture's pane may least
+        be, and with it the smallest the window may be.
+
+        The pane itself needs nothing said: the paned window lays itself out
+        again when what a pane holds asks for another size, and `PaneLimits`
+        holds on that."""
+        self._notes_pending = False
+        try:
+            height = self._preview_notes.winfo_reqheight()
+        except tk.TclError:
+            return
+        if height != self._notes_height:
+            self._notes_height = height
+            self._refit_minimum()
+
+    def _strip_least(self) -> int:
+        return self.strip.winfo_reqheight()
+
+    def _bottom_least(self) -> int:
+        """The progress and its buttons, and three lines of the log."""
+        return self._progress_box.winfo_reqheight() + _px(50)
+
+    def _hold_panes(self) -> None:
+        for limits in self._limits:
+            limits.hold()
+
+    def _root_resized(self, event) -> None:
+        if event.widget is self.root:
+            self._refit_minimum()
+
+    def _refit_minimum(self) -> None:
+        """Say the smallest the window may be: what its header and its panes
+        ask, and never less than it was before there was a rule.
+
+        Only while the window is on screen: said to a window that is not --
+        the tests keep theirs withdrawn -- it makes the toolkit create the
+        real window early, 16 ms of the fixture's first update, and the first
+        thing the window does on being shown is tell this again."""
+        try:
+            if not self.root.winfo_viewable():
+                return
+            outer, right = self._limits
+            width = max(_px(900), self._head.winfo_reqwidth(), outer.smallest())
+            height = max(_px(600), self._head.winfo_reqheight() + _px(2)
+                         + right.smallest())
+            screen = windowing.screen_of(self.root)
+            least = (min(width, screen.w), min(height, screen.h))
+            if least != self._least:
+                self._least = least
+                self.root.minsize(*least)
+        except tk.TclError:
+            pass
 
     def _restore(self) -> None:
         """Put back what was set last time, control by control.
@@ -1160,6 +1277,10 @@ class ScannerGui:
                     pane.sashpos(index, int(position))
                 except (tk.TclError, ValueError, TypeError):
                     pass
+        # What was kept may be a divider dragged to nothing by a window that
+        # allowed it.
+        self._hold_panes()
+        self._refit_minimum()
 
     def _read_settings_again(self) -> bool:
         """Read the settings file the launch could not, and keep what it
@@ -1976,7 +2097,14 @@ class ScannerGui:
                    lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
         canvas.bind("<Configure>",
                     lambda e: canvas.itemconfigure(window, width=e.width))
+        # The column is as wide as its controls ask. The canvas asked for
+        # `_px(262)` whatever it held, which is what the controls asked for in
+        # the font this was drawn in: where they ask more -- 335 on a Mac --
+        # the right of every row was cut off at the column's edge, with
+        # nothing to scroll to it.
+        windowing.follow_width(canvas, inner)
         self._column = (canvas, inner)
+        self._column_bar = bar
         return inner
 
     def _build_scan(self, parent: ttk.Frame) -> None:
@@ -2321,8 +2449,11 @@ class ScannerGui:
     def _build_preview(self, parent: ttk.PanedWindow) -> None:
         top = ttk.Frame(parent)
         parent.add(top, weight=5)
+        # Packed last, below: the toolbar and the caption are packed from the
+        # bottom first, so the picture is what gives way when the pane is
+        # short. Packed after it they got what it left, which was half their
+        # height and then nothing.
         self.canvas = tk.Canvas(top, background="#1b1b1b", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
         self.canvas.bind("<Configure>", lambda _e: self._schedule_redraw())
         self.canvas.bind("<Button-1>", self.on_press)
         self.canvas.bind("<B1-Motion>", self.on_drag)
@@ -2341,8 +2472,7 @@ class ScannerGui:
         self._scrolls(self.canvas, self._wheel_over_picture,
                       precise=self._touchpad_over_picture)
 
-        bar = ttk.Frame(top, padding=(6, 4))
-        bar.pack(fill="x")
+        bar = self._preview_bar = ttk.Frame(top, padding=(6, 4))
         ttk.Label(bar, text="view").pack(side="left")
         self.v_channel = tk.StringVar(value="RGB")
         self.channel_buttons = {}
@@ -2367,14 +2497,30 @@ class ScannerGui:
         ttk.Label(bar, textvariable=self.v_zoomtext, width=7,
                   anchor="e").pack(side="right", padx=(0, 8))
         # Fixed width and monospaced: it changes on every mouse move, and a
-        # label that resizes with its text drags the whole toolbar with it.
+        # label that resizes with its text drags what is beside it with it.
+        # On the caption's line, at its right, and not in the toolbar, where
+        # it asked 284 px of the ~1000 the toolbar did and was the first
+        # thing a narrow window lost.
+        notes = self._preview_notes = ttk.Frame(top)
         self.v_readout = tk.StringVar(value="")
-        ttk.Label(bar, textvariable=self.v_readout, width=40, anchor="w",
-                  font=_font(9, fixed=True),
-                  foreground="#888").pack(side="left", padx=(12, 0))
+        self._readout = ttk.Label(notes, textvariable=self.v_readout, width=40,
+                                  anchor="nw", font=_font(9, fixed=True),
+                                  foreground="#888")
+        self._readout.pack(side="right", anchor="n", padx=(0, 6))
+        # The caption of a roll frame is a sentence or three -- its label, how
+        # it was held, what the aim said -- and is wrapped to what the readout
+        # leaves it: packed unwrapped beside it, the readout took its place
+        # from the right and the end of every long one was cut off.
         self.v_caption = tk.StringVar(value="nothing scanned yet")
-        ttk.Label(top, textvariable=self.v_caption,
-                  foreground="#777").pack(anchor="w", padx=6)
+        self._caption = ttk.Label(notes, textvariable=self.v_caption,
+                                  foreground="#777", justify="left")
+        self._caption.pack(side="left", anchor="nw", padx=6)
+        self._notes_height = 0
+        self._notes_pending = False
+        notes.bind("<Configure>", self._wrap_caption)
+        notes.pack(side="bottom", fill="x")
+        bar.pack(side="bottom", fill="x")
+        self.canvas.pack(fill="both", expand=True)
 
         # Placed rather than packed, so it floats in the corner of the picture
         # instead of taking width from it -- and so a canvas redraw, which
@@ -2400,7 +2546,7 @@ class ScannerGui:
 
         bottom = ttk.Frame(parent)
         parent.add(bottom, weight=2)
-        prog = ttk.Frame(bottom, padding=(6, 4))
+        prog = self._progress_box = ttk.Frame(bottom, padding=(6, 4))
         prog.pack(fill="x")
         # Empty and taking no attention outside a roll -- set only from
         # on_roll() onward, cleared when the roll ends. See _update_roll_eta.
@@ -3031,10 +3177,7 @@ class ScannerGui:
         check.focus_set()
         top.bind("<Return>", lambda _e: choose("measure"))
         top.bind("<Escape>", lambda _e: choose(None))
-        top.update_idletasks()
-        x = parent.winfo_rootx() + (parent.winfo_width() - top.winfo_width()) // 2
-        y = parent.winfo_rooty() + 120
-        top.geometry(f"+{max(0, x)}+{max(0, y)}")
+        windowing.open_over(top, parent)
 
     def _refused_up_front(self, title: str, predpi: int, dpi: int | None = None,
                           infrared: bool = False, film: str = "",
@@ -5299,6 +5442,7 @@ class ScannerGui:
         button.configure(command=stopping)
         button.pack(anchor="e")
         top.protocol("WM_DELETE_WINDOW", stopping)
+        windowing.open_over(top, windowing.working_window(self.root))
 
         def grab(tries: int = 20) -> None:
             # A window not drawn yet cannot be grabbed; asked again shortly.
@@ -7939,6 +8083,10 @@ class ScannerGui:
         top = tk.Toplevel(self.root)
         top.title("Not filed" if outcome == NOT_FILED else "Copy not written")
         top.transient(self.root)
+        # A message and its button, wrapped at a width of their own: of a size
+        # that cannot be made smaller, and so not one that can lose its button,
+        # as the calibration question and Duplicate's dialog are.
+        top.resizable(False, False)
         frame = ttk.Frame(top, padding=16)
         frame.pack(fill="both", expand=True)
         ttk.Label(frame, wraplength=460, justify="left", text=(
@@ -7947,6 +8095,7 @@ class ScannerGui:
             + " on the filmstrip and said in the log.")).pack(anchor="w")
         ttk.Button(frame, text="Close", command=top.destroy).pack(
             anchor="e", pady=(10, 0))
+        windowing.open_over(top, windowing.working_window(self.root))
         self._filing_window = top
 
     def _mark_filed(self, filing) -> None:
@@ -14653,13 +14802,17 @@ class _ShortcutSettings:
         self.top = tk.Toplevel(gui.root)
         self.top.title("Shortcuts")
         self.top.transient(gui.root)
-        self.top.geometry(_geometry(620, 760))
+        windowing.open_over(self.top, gui.root, size=(_px(620), _px(760)))
+        # What wraps follows the window, and the window has a smallest size:
+        # it was made 250 x 150 and lost its Close button, which was packed
+        # last, behind a body that took everything (`windowing`).
+        self._wrapped = windowing.Wrapped(self.top)
 
         outer = ttk.Frame(self.top, padding=(12, 10))
         outer.pack(fill="both", expand=True)
         ttk.Label(outer, font=_font(13, bold=True),
                   text="Shortcuts").pack(anchor="w")
-        ttk.Label(
+        self._wrapped.add(ttk.Label(
             outer, foreground="#777", justify="left", wraplength=580,
             text=("Click a key to change it, then press the one you want. The "
                   "same key can be used in different windows -- the arrows walk "
@@ -14670,7 +14823,7 @@ class _ShortcutSettings:
                   "starts: they cost minutes of the scanner, and a slip on the "
                   "keyboard is not a decision to spend them. Nothing "
                   "calibrates or moves film from a key.")
-        ).pack(anchor="w", pady=(2, 10))
+        ), pad=24).pack(anchor="w", pady=(2, 10))
 
         host = ttk.Frame(outer)
         host.pack(fill="both", expand=True)
@@ -14698,8 +14851,9 @@ class _ShortcutSettings:
                     self._row(table, action, row)
                     row += 1
 
+        # From the bottom and ahead of the table, which is what gives way.
         foot = ttk.Frame(outer)
-        foot.pack(fill="x", pady=(10, 0))
+        foot.pack(side="bottom", fill="x", pady=(10, 0), before=host)
         ttk.Button(foot, text="Restore all defaults",
                    command=self._restore_all).pack(side="left")
         self.v_note = tk.StringVar()
@@ -14711,6 +14865,8 @@ class _ShortcutSettings:
                      lambda amount, _s: self.canvas.yview_scroll(amount, "units"),
                      precise=lambda dx, dy: _scroll_pixels(self.canvas, dx, dy))
         self.top.bind("<Escape>", self._escape)
+        windowing.follow_width(self.canvas, table)
+        self._wrapped.keep_whole_soon()
 
     def _row(self, table, action, row: int) -> None:
         line = ttk.Frame(table)
@@ -14843,9 +14999,11 @@ class _FrameAdjuster:
     so 2x is most of what there is anyway.
     """
 
-    #: 704 tall since the help line above the picture wraps: about four lines
-    #: more than the one it was cut down to, so the picture keeps its size.
-    WIDTH, HEIGHT = 900, 704
+    #: 730 tall: 704 since the help line above the picture wraps -- about four
+    #: lines more than the one it was cut down to -- and 26 more since the
+    #: reading has a line of its own under the picture, so that the picture
+    #: keeps its size (726 x 487 on the demo's stored walk, 687 x 461 at 704).
+    WIDTH, HEIGHT = 900, 730
     GUIDE = "#e8b64c"                        # the sheet's amber, reused
     #: The frame-edge detector's reading: red like the sheet's edge marks,
     #: dotted so the pixels under it stay visible, and heavier than the
@@ -14875,7 +15033,8 @@ class _FrameAdjuster:
         self.top = tk.Toplevel(sheet.top)
         self.top.title("Frame position")
         self.top.transient(sheet.top)
-        self.top.geometry(f"{self.WIDTH}x{self.HEIGHT}")
+        windowing.open_over(self.top, sheet.top, size=(self.WIDTH, self.HEIGHT))
+        self._wrapped = windowing.Wrapped(self.top)
 
         outer = ttk.Frame(self.top, padding=10)
         outer.pack(fill="both", expand=True)
@@ -14897,7 +15056,7 @@ class _FrameAdjuster:
         # is the prescan as it came (`_source`), so a frame the sheet shows
         # turned upright or flipped opens on its side or mirrored, and
         # nothing else in this window says why.
-        ttk.Label(
+        self._wrapped.add(ttk.Label(
             outer, foreground="#777", wraplength=self.WIDTH - _px(24),
             justify="left",
             text=("Drag the picture, or use the arrow keys, to set where the "
@@ -14915,7 +15074,25 @@ class _FrameAdjuster:
                   "where the detector puts it; Return keeps it and moves to "
                   "the next frame. Shown as the film sits in the transport, "
                   "not turned or flipped as the sheet shows it.")
-        ).pack(anchor="w", pady=(0, 6))
+        ), pad=20).pack(anchor="w", pady=(0, 6))
+
+        # The controls are packed from the bottom, ahead of the picture, so
+        # the picture is what gives way when the window is short: packed
+        # after it they were cut off in turn, last first, and "Scan this
+        # frame" was not on screen even at the window's own size.
+        nav = ttk.Frame(outer)
+        nav.pack(side="bottom", fill="x", pady=(8, 0))
+        row = ttk.Frame(outer)
+        row.pack(side="bottom", fill="x", pady=(8, 0))
+        # The reading is a sentence and has a line of its own, wrapped: beside
+        # the buttons in the row above it asked 687 px, and pushed the tick
+        # out of a 900 px window.
+        self.v_read = tk.StringVar()
+        self._wrapped.add(ttk.Label(outer, textvariable=self.v_read,
+                                    font=_font(11), wraplength=self.WIDTH,
+                                    justify="left"),
+                          pad=20, var=self.v_read).pack(
+                              side="bottom", anchor="w", pady=(8, 0))
 
         self.canvas = tk.Canvas(outer, background="#1e1e1e",
                                 highlightthickness=0)
@@ -14925,8 +15102,6 @@ class _FrameAdjuster:
         self.canvas.bind("<ButtonRelease-1>", self._release)
         self.canvas.bind("<Configure>", lambda _e: self._draw())
 
-        row = ttk.Frame(outer)
-        row.pack(fill="x", pady=(8, 0))
         ttk.Button(row, text="\u25c0", width=3,
                    command=lambda: self._step(-1)).pack(side="left")
         ttk.Button(row, text="\u25b6", width=3,
@@ -14937,16 +15112,11 @@ class _FrameAdjuster:
         ttk.Label(row, text="step").pack(side="left", padx=(12, 4))
         ttk.Combobox(row, textvariable=gui.v_adjuststep, width=8,
                      state="readonly", values=list(ADJUST_STEPS)).pack(side="left")
-        self.v_read = tk.StringVar()
-        ttk.Label(row, textvariable=self.v_read,
-                  font=_font(11)).pack(side="left", padx=12)
 
         self.v_tick = tk.BooleanVar(value=True)
         ttk.Checkbutton(row, text="Scan this frame", variable=self.v_tick,
                         command=self._tick_changed).pack(side="right")
 
-        nav = ttk.Frame(outer)
-        nav.pack(fill="x", pady=(8, 0))
         ttk.Button(nav, text="\u25c0 Previous frame",
                    command=lambda: self._go(-1)).pack(side="left")
         ttk.Button(nav, text="Next frame \u25b6",
@@ -14958,6 +15128,7 @@ class _FrameAdjuster:
         self.rebind()
         self.canvas.focus_set()
         self._load()
+        self._wrapped.keep_whole_soon()
 
     # -- the keyboard ------------------------------------------------------
 
@@ -15282,8 +15453,9 @@ class _RollBrowser:
 
         self.top = tk.Toplevel(gui.root)
         self.top.title("Rolls")
-        self.top.geometry(_geometry(940, 520))
         self.top.transient(gui.root)
+        windowing.open_over(self.top, gui.root, size=(_px(940), _px(520)))
+        self._wrapped = windowing.Wrapped(self.top)
         outer = ttk.Frame(self.top, padding=10)
         outer.pack(fill="both", expand=True)
 
@@ -15331,22 +15503,31 @@ class _RollBrowser:
             self.table.bind(sequence, self._menu)
         self.top.bind("<Escape>", lambda _e: self.top.destroy())
 
+        # From the bottom and ahead of the table, which is what gives way:
+        # packed last, the buttons were the first thing a short window lost.
         buttons = ttk.Frame(outer)
-        buttons.pack(fill="x", pady=(10, 0))
+        buttons.pack(side="bottom", fill="x", pady=(10, 0), before=body)
         ttk.Button(buttons, text="Close",
                    command=self.top.destroy).pack(side="right")
+        acts = []
         for text, call in (("Open", self._open),
                            ("Export ...", self._export),
                            ("Duplicate", self._duplicate),
                            ("Delete", self._delete)):
-            ttk.Button(buttons, text=text,
-                       command=call).pack(side="right", padx=(0, 6))
+            act = ttk.Button(buttons, text=text, command=call)
+            act.pack(side="right", padx=(0, 6))
+            acts.append(act)
         self.v_note = tk.StringVar()
-        ttk.Label(buttons, textvariable=self.v_note, foreground="#777",
-                  wraplength=420, justify="left").pack(side="left")
+        # Beside the buttons, so it wraps at what they leave of the window.
+        note = ttk.Label(buttons, textvariable=self.v_note, foreground="#777",
+                         wraplength=420, justify="left")
+        note.pack(side="left")
+        self._wrapped.add(note, pad=lambda: 24 + sum(
+            b.winfo_reqwidth() + 6 for b in acts) + 90, var=self.v_note)
 
         self._fill()
         self._say_trash()
+        self._wrapped.keep_whole_soon()
 
     #: What the note under the table always says.
     NOTE = "Unfinished rolls are marked. Opening one offers to finish it."
@@ -16123,8 +16304,12 @@ class _ContactSheet:
         # rectangle on a grey sheet.
         self.MOUNT_BG = self.top.cget("background")
         self.top.transient(gui.root)
-        self.top.geometry(_geometry(980, 720))
+        windowing.open_over(self.top, gui.root, size=(_px(980), _px(720)))
         self._size = (_px(980), _px(720))
+        # What wraps follows the window's width, and the window has a smallest
+        # size (`_fit_window`): a sheet was made 500 x 400 and lost its Scan
+        # button, and its header was cut off at the edge of a 700 px one.
+        self._wrapped = windowing.Wrapped(self.top)
         # Its own menu, parented on this window, so closing the sheet takes it
         # with it rather than leaving one attached to the main window.
         self.menu = tk.Menu(self.top, tearoff=0)
@@ -16158,8 +16343,9 @@ class _ContactSheet:
                     "given -- nothing moves until you commission the scan. The "
                     "film goes to the first frame ticked, and every frame "
                     "nobody ticked after it costs its advance only.")
-        ttk.Label(outer, foreground="#777", justify="left", wraplength=940,
-                  text=said).pack(anchor="w", pady=(0, 8))
+        self._wrapped.add(
+            ttk.Label(outer, foreground="#777", justify="left", wraplength=940,
+                      text=said), pad=20).pack(anchor="w", pady=(0, 8))
 
         # Canvas-with-a-frame-inside, the same shape as the options column:
         # Tk has no scrollable frame of its own.
@@ -16182,6 +16368,10 @@ class _ContactSheet:
         for cell, result in enumerate(self.frames):
             self._cell(grid, result, cell // self.COLUMNS,
                        cell % self.COLUMNS, cell)
+        # The window is no narrower than its four pictures: made narrower,
+        # each was cut off at its right edge (7 px of every one at the
+        # window's own width).
+        self._follow_grid = windowing.follow_width(self.canvas, grid)
 
         # The footer is packed from the bottom and ahead of the body, so the
         # body is what gives way when the window is short: a footer packed
@@ -16195,10 +16385,17 @@ class _ContactSheet:
         # "6 of 6 chosen · about 20m 33s, up to 5m 42s more if every hold
         # takes its 3 moves" is ~515 px on one line, which with the buttons
         # asked for 1215 px in a 980 window and clipped the last of them.
+        # Not given `var=`, so the window's smallest height does not follow its
+        # text: it is written on every step of a slider, measuring again costs
+        # 0.2-0.3 s here, and the footer cannot be cut off in any case -- it is
+        # packed ahead of the body -- so a second line of it costs the pictures
+        # 16 pixels of a window made as small as it may be, with the switch
+        # off. With it on the window's smallest height is the screen's already.
         self.v_count = tk.StringVar()
-        ttk.Label(foot, textvariable=self.v_count, foreground="#777",
-                  wraplength=940, justify="left").pack(side="top", anchor="w",
-                                                       pady=(0, 4))
+        self._wrapped.add(
+            ttk.Label(foot, textvariable=self.v_count, foreground="#777",
+                      wraplength=940, justify="left"),
+            pad=20).pack(side="top", anchor="w", pady=(0, 4))
         buttons = ttk.Frame(foot)
         buttons.pack(side="top", fill="x")
         ttk.Button(buttons, text="All", command=lambda: self._set_all(True)
@@ -16235,7 +16432,7 @@ class _ContactSheet:
         if self.common_on:
             self._show_exposure()
         self._changed()
-        self._fit_window()
+        self._fit_window(centre=True)
 
     # -- what the roll will be scanned with --------------------------------
 
@@ -16306,8 +16503,9 @@ class _ContactSheet:
 
         self._build_common(frame)
 
-        self.l_options = ttk.Label(frame, foreground="#8a6d00", wraplength=900,
-                                   justify="left")
+        self.l_options = self._wrapped.add(
+            ttk.Label(frame, foreground="#8a6d00", wraplength=900,
+                      justify="left"), pad=44)
         self.l_options.pack(anchor="w", pady=(4, 0))
 
     def scan_options(self) -> dict:
@@ -16347,9 +16545,9 @@ class _ContactSheet:
                   "frame is metered").pack(side="left")
 
         panel = self.p_common = ttk.Frame(frame)
-        self.l_beta = ttk.Label(panel, text=contact.BETA_NOTE,
-                                foreground=BETA_INK, wraplength=900,
-                                justify="left")
+        self.l_beta = self._wrapped.add(
+            ttk.Label(panel, text=contact.BETA_NOTE, foreground=BETA_INK,
+                      wraplength=900, justify="left"), pad=44)
         self.l_beta.pack(anchor="w", pady=(4, 0))
         line = ttk.Frame(panel)
         line.pack(fill="x", pady=(4, 0))
@@ -16361,11 +16559,15 @@ class _ContactSheet:
         rule.bind("<<ComboboxSelected>>", lambda _e: self._rule_changed())
         self.c_rule = rule
         # Wrapped, so the row asks for ~720 px rather than the ~1000 its
-        # one line did.
-        ttk.Label(line, foreground="#777", wraplength=520, justify="left",
-                  text=("from the walk's prescans. The pictures show the "
-                        "print, inverted for a negative, whatever the main "
-                        "window's invert is set to.")).pack(side="left")
+        # one line did -- and at what the window leaves beside the box.
+        said = ttk.Label(line, foreground="#777", wraplength=520,
+                         justify="left",
+                         text=("from the walk's prescans. The pictures show "
+                               "the print, inverted for a negative, whatever "
+                               "the main window's invert is set to."))
+        said.pack(side="left")
+        self._wrapped.add(said, pad=lambda: 44 + 16 + sum(
+            w.winfo_reqwidth() for w in line.pack_slaves() if w is not said))
 
         grid = ttk.Frame(panel)
         grid.pack(fill="x", pady=(2, 0))
@@ -16398,7 +16600,8 @@ class _ContactSheet:
                 var, readout, scale)
         self.l_hint = ttk.Label(panel, foreground="#777")
         self.l_hint.pack(anchor="w", pady=(2, 0))
-        self.l_exposure = ttk.Label(panel, wraplength=900, justify="left")
+        self.l_exposure = self._wrapped.add(
+            ttk.Label(panel, wraplength=900, justify="left"), pad=44)
         self.l_exposure.pack(anchor="w", pady=(2, 0))
         # The strip taken again at this exposure, to judge the frames on
         # what the scan will hold rather than on a prediction from the
@@ -16408,8 +16611,10 @@ class _ContactSheet:
         self.b_look = ttk.Button(looking, text="Prescan again at this exposure",
                                  command=self._look)
         self.b_look.pack(side="left")
-        self.l_looks = ttk.Label(looking, foreground="#777", wraplength=700,
-                                 justify="left")
+        self.l_looks = self._wrapped.add(
+            ttk.Label(looking, foreground="#777", wraplength=700,
+                      justify="left"),
+            pad=lambda: 44 + 8 + self.b_look.winfo_reqwidth())
         self.l_looks.pack(side="left", padx=(8, 0))
         if self.common_on:
             panel.pack(fill="x", after=self._common_row)
@@ -16565,15 +16770,23 @@ class _ContactSheet:
         self._changed()
         self._fit_window()
 
-    def _fit_window(self) -> None:
+    def _fit_window(self, centre: bool = False) -> None:
         """Grow the window to what its parts ask for, never shrink it.
 
         The footer and the options are packed so they cannot be clipped
         off the bottom, but the strip of pictures above them is what gives
         way, and the common-exposure panel is ~230 px of it: a window that
         stays at 980x720 with the switch on shows the frames through a slit.
-        Capped at the screen, where the body scrolls as it always did."""
+        Capped at the screen, where the body scrolls as it always did. The
+        window's smallest size is said again each time, as what it holds
+        changes (`windowing.keep_whole`), and the window is kept on the
+        screen once it has grown. `centre`, as it is built and has not been
+        shown: put in the middle of the window it came from again at the size
+        it ended with, rather than where its corner was for the size it began
+        with -- grown 32 pixels wider it sat 16 right of the middle."""
         try:
+            self._follow_grid()
+            windowing.keep_whole(self.top, self._wrapped)
             # More than once: a wrapped label asks for a different height
             # once the width it wraps at is settled.
             for _ in range(3):
@@ -16589,6 +16802,10 @@ class _ContactSheet:
                 if (width, height) == (have_w, have_h):
                     break
                 self.top.geometry(f"{width}x{height}")
+            if centre:
+                windowing.open_over(self.top, self.gui.root, size=self._size)
+            else:
+                windowing.keep_on_screen(self.top)
         except tk.TclError:
             pass
 

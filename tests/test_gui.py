@@ -39,6 +39,8 @@ pytest.importorskip("tkinter")
 
 gui = load_tool("gui")
 
+from tools import windowing  # noqa: E402   (the repo root is on sys.path once `gui` is loaded)
+
 
 # -- the stop button --------------------------------------------------------
 
@@ -13583,6 +13585,11 @@ def test_finishing_a_later_strip_names_its_frames_by_the_rolls_numbers(
     monkeypatch.setattr(app.session, "submit", jobs.append)
     monkeypatch.setattr(gui.messagebox, "askokcancel",
                         lambda t, m, **k: asked.append(m) or True)
+    # A window that has not heard where the film is, which the seek below is
+    # said for: the session reports the counter as it opens and the window
+    # reads it whenever Tk next runs its timers, which under load is the
+    # fixture's own update (as in the test above).
+    app._transport = None
     app.on_roll()
     (job,) = jobs
     assert (job.start_at, job.only, job.rest_from) == (2, (2,), 4)
@@ -15602,6 +15609,7 @@ def test_the_whole_of_a_finished_strip_from_frame_1_offers_the_next_from_its_fir
     app.open_roll(roll / "strip-02")
     app.v_startat.set("1")
     app.v_last.set(last)
+    app._transport = None        # not heard where the film is: see above
     jobs, asked = _plain_roll(app, monkeypatch)
     (job,) = jobs
     assert job.out == str(roll) and job.new_strip
@@ -16275,7 +16283,11 @@ def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
         # Height: the window manager may hold the window a little under what
         # is asked (the menu bar and the dock), and the body is what gives
         # way -- the footer's buttons below are what must not.
-        assert top.winfo_reqheight() <= height + 12, (
+        # ... and where it holds a window to most of the screen's height (774
+        # of 900 here, with the dock) a sheet that asks for more is as tall as
+        # it can be: what has to hold then is the footer, checked below.
+        assert (top.winfo_reqheight() <= height + 12
+                or height >= int(top.winfo_screenheight() * windowing.USABLE)), (
             f"{label}: asks {top.winfo_reqheight()} px in a {height} one")
         assert sheet.canvas.winfo_height() >= 150, (
             f"{label}: the frames are shown through a slit")
@@ -17065,3 +17077,656 @@ def test_a_look_through_the_real_session_reaches_the_sheet_and_is_found_again(
     app._close_sheet()
     app.open_roll(folder)
     assert app.sheet.looks == {}
+
+
+# -- where windows open ------------------------------------------------------
+
+
+def _showing(window, size="1180x800+70+50"):
+    """The main window on screen, which the `window` fixture keeps withdrawn:
+    a window opens over what is showing, so over a withdrawn one it has no
+    place to be put."""
+    app, root = window
+    root.deiconify()
+    root.geometry(size)
+    root.update()
+    return app, root
+
+
+def _within(child, parent):
+    """The child's client area lies inside the parent's."""
+    return (parent.winfo_rootx() <= child.winfo_rootx()
+            and child.winfo_rootx() + child.winfo_width()
+            <= parent.winfo_rootx() + parent.winfo_width()
+            and parent.winfo_rooty() <= child.winfo_rooty()
+            and child.winfo_rooty() + child.winfo_height()
+            <= parent.winfo_rooty() + parent.winfo_height())
+
+
+def _where(top):
+    return (top.winfo_rootx(), top.winfo_rooty(),
+            top.winfo_width(), top.winfo_height())
+
+
+def test_every_window_the_program_opens_is_inside_the_one_it_came_from(
+        window, tmp_path, monkeypatch):
+    """Stefan, 2026-12-05: the calibration question "opens somewhere weird",
+    "everything that opens as another window has to stay in the actual area
+    of the window". The sheet, the shortcuts, the roll browser, the frame
+    position window, the calibration question, the filing notice and
+    Duplicate's dialog each open in the middle of the window they came from."""
+    import threading
+
+    app, root = _showing(window)
+    # the contact sheet, over the main window
+    _app, _root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    root.update()
+    assert sheet.top.winfo_viewable()
+    assert _within(sheet.top, root), (_where(sheet.top), _where(root))
+    # the frame position window, over the sheet
+    sheet.adjust(0)
+    root.update()
+    adjuster = sheet._adjuster.top
+    # as tall as the sheet and then some (730 and a title bar in 720), so it
+    # starts at the sheet's top, and is centred across it
+    assert adjuster.winfo_rooty() - 40 <= sheet.top.winfo_rooty()
+    assert (sheet.top.winfo_rootx() <= adjuster.winfo_rootx()
+            and adjuster.winfo_rootx() + adjuster.winfo_width()
+            <= sheet.top.winfo_rootx() + sheet.top.winfo_width()), (
+        _where(adjuster), _where(sheet.top))
+    sheet._adjuster.top.destroy()
+    # the shortcuts
+    app.on_shortcuts()
+    root.update()
+    editor = app._shortcut_editor.top
+    assert _within(editor, root), (_where(editor), _where(root))
+    editor.destroy()
+    # the roll browser
+    rolls = Path(app.session.rolls)
+    rolls.mkdir(parents=True, exist_ok=True)
+    _walked_folder(rolls, count=2)
+    browser = gui._RollBrowser(app, gui.rolls_on_disk(rolls))
+    root.update()
+    assert _within(browser.top, root), (_where(browser.top), _where(root))
+    browser.top.destroy()
+    # the calibration question, from the main window and from the sheet
+    app.calibrated = False
+    app.ask_to_calibrate()
+    root.update()
+    prompt = app._calibrate_prompt
+    assert prompt.winfo_viewable()
+    assert _within(prompt, root), (_where(prompt), _where(root))
+    prompt.destroy()
+    app._calibrate_prompt = None
+    app.ask_to_calibrate(sheet.top)
+    root.update()
+    prompt = app._calibrate_prompt
+    assert _within(prompt, sheet.top), (_where(prompt), _where(sheet.top))
+    prompt.destroy()
+    app._calibrate_prompt = None
+    # the filing notice and Duplicate's dialog
+    app._filing_notice(gui.NOT_FILED, "a pass could not be filed")
+    root.update()
+    assert _within(app._filing_window, root)
+    app._filing_window.destroy()
+    copying = app._copying(Path("a"), Path("b"), threading.Event())
+    root.update()
+    try:
+        assert _within(copying, root), (_where(copying), _where(root))
+    finally:
+        copying.grab_release()
+        copying.destroy()
+
+
+def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
+        window, tmp_path, monkeypatch):
+    """It was opened 980 wide in the middle, and then grew to what its pictures
+    ask: grown from its corner it sat half the difference right of the middle
+    (demo-gui-tester, 2026-12-06)."""
+    app, root = _showing(window)
+    _app, _root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    _pump(root, 300)
+    top = sheet.top
+    assert top.winfo_width() > gui._px(980)       # it did grow, or this says nothing
+    sheet_middle = top.winfo_rootx() + top.winfo_width() // 2
+    root_middle = root.winfo_rootx() + root.winfo_width() // 2
+    assert abs(sheet_middle - root_middle) <= 3, (sheet_middle, root_middle)
+    top.destroy()
+
+
+def test_a_window_follows_its_parent_to_wherever_it_is_on_the_screen(
+        window, tmp_path, monkeypatch):
+    """Not the middle of the screen, not where the last one was: the middle of
+    the window it came from, wherever that window has been put."""
+    app, root = _showing(window, "1000x700+10+10")
+    app.calibrated = False
+    app.ask_to_calibrate()
+    root.update()
+    near = app._calibrate_prompt
+    first = (near.winfo_rootx() - root.winfo_rootx(),
+             near.winfo_rooty() - root.winfo_rooty())
+    near.destroy()
+    app._calibrate_prompt = None
+    root.geometry("1000x700+300+160")
+    root.update()
+    app.ask_to_calibrate()
+    root.update()
+    moved = app._calibrate_prompt
+    assert (moved.winfo_rootx() - root.winfo_rootx(),
+            moved.winfo_rooty() - root.winfo_rooty()) == first
+    moved.destroy()
+    app._calibrate_prompt = None
+
+
+def test_a_question_is_asked_over_the_window_the_operator_is_working_in(
+        window, tmp_path, monkeypatch):
+    """A question asked from the contact sheet is about the sheet: it opens
+    over the sheet, not over the main window behind it. A call that names a
+    parent keeps it."""
+    app, root = _showing(window)
+    _app, _root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=3)
+    root.update()
+    # `_common_sheet` answered the dialogs on the wrapper itself; these go
+    # through it to the module underneath
+    for name in ("showinfo", "showerror"):
+        monkeypatch.delitem(vars(gui.messagebox), name, raising=False)
+    seen = []
+    monkeypatch.setattr(windowing._messagebox, "showinfo",
+                        lambda title, message, **k: seen.append(k.get("parent")))
+    monkeypatch.setattr(root, "focus_get", lambda: sheet.canvas)
+    gui.messagebox.showinfo("Scan", "A sentence.")
+    assert seen[-1] is sheet.top
+    gui.messagebox.showinfo("Scan", "A sentence.", parent=root)
+    assert seen[-1] is root
+    monkeypatch.setattr(root, "focus_get", lambda: None)
+    gui.messagebox.showinfo("Scan", "A sentence.")
+    assert seen[-1] is root                      # nobody in particular: the main window
+    # the constants and the other dialogs are the modules' own
+    assert gui.messagebox.YES == windowing._messagebox.YES
+    asked = []
+    monkeypatch.setattr(windowing._filedialog, "askdirectory",
+                        lambda **k: asked.append(k.get("parent")) or "")
+    monkeypatch.setattr(root, "focus_get", lambda: sheet.canvas)
+    gui.filedialog.askdirectory(title="x")
+    assert asked[-1] is sheet.top
+
+
+def test_the_filing_notice_cannot_be_made_smaller_than_its_message_and_button(
+        window):
+    """It had a width for its message and no smallest size, so a window made
+    small cut the message off and lost the Close button (demo-gui-tester,
+    2026-12-06). It is of one size, like the calibration question, and at it
+    the message and the button are whole."""
+    app, root = window
+    root.deiconify()
+    for outcome, text in ((gui.NOT_FILED, "a pass could not be filed"),
+                          (gui.COPY_FAILED, "\n".join(
+                              f"frame {k}: the disk is full" for k in range(6)))):
+        app._filing_notice(outcome, text)
+        root.update()
+        top = app._filing_window
+        assert top.resizable() == (False, False)
+        assert _cut_off(top) == []
+        closes = [w for w in top.winfo_children()[0].winfo_children()
+                  if w.winfo_class() == "TButton"]
+        assert [w.cget("text") for w in closes] == ["Close"]
+        assert closes[0].winfo_ismapped()
+        top.destroy()
+
+
+# -- the smallest a window may be ---------------------------------------------
+
+#: What an operator reads and presses. A window made as small as it may be holds
+#: every one of these whole: a picture, a log and a list give way instead, which
+#: is what they are for.
+_CONTROLS = {"TButton", "TCheckbutton", "TRadiobutton", "TCombobox", "TEntry",
+             "TLabel", "TSpinbox", "TScale", "Button", "Checkbutton",
+             "Radiobutton", "Entry", "Label"}
+
+
+def _cut_off(top):
+    """The controls under `top` that are not on show whole: unmapped, or given
+    less room than they asked for. A control in a frame that is itself not
+    shown, as the sheet's options are with the switch off, is not meant to be."""
+    found, stack = [], list(top.winfo_children())
+    while stack:
+        widget = stack.pop()
+        if widget.winfo_class() == "Toplevel":
+            continue                        # a window of its own, with its own size
+        stack.extend(widget.winfo_children())
+        if (widget.winfo_class() not in _CONTROLS
+                or not widget.winfo_manager()):
+            continue
+        parent, hidden = widget.master, False
+        while parent is not None and parent is not top:
+            if parent.winfo_class() != "Toplevel" and not parent.winfo_ismapped():
+                hidden = True
+                break
+            parent = parent.master
+        if hidden:
+            continue
+        if (not widget.winfo_ismapped()
+                or widget.winfo_width() < widget.winfo_reqwidth()
+                or widget.winfo_height() < widget.winfo_reqheight()):
+            try:
+                text = str(widget.cget("text"))[:30]
+            except Exception:
+                text = ""
+            found.append((widget.winfo_class(), text,
+                          (widget.winfo_width(), widget.winfo_height()),
+                          (widget.winfo_reqwidth(), widget.winfo_reqheight())))
+    return found
+
+
+def _made_as_small_as_may_be(root, top, label):
+    """The window at the smallest size it says it may be, and what is cut."""
+    width, height = top.minsize()
+    screen = (top.winfo_screenwidth(), top.winfo_screenheight())
+    assert width <= screen[0] and height <= screen[1], (label, (width, height))
+    top.geometry(f"{width}x{height}")
+    _pump(root, 250)
+    assert top.winfo_width() >= width, label
+    return _cut_off(top)
+
+
+def _popups(window, tmp_path, monkeypatch):
+    """The shortcuts, the roll browser, the frame position window and the
+    contact sheet, each open: name -> window."""
+    app, root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    sheet.top.deiconify()
+    sheet.adjust(0)
+    app.on_shortcuts()
+    rolls = Path(app.session.rolls)
+    rolls.mkdir(parents=True, exist_ok=True)
+    _walked_folder(rolls, count=3)
+    browser = gui._RollBrowser(app, gui.rolls_on_disk(rolls))
+    shown = {"contact sheet": sheet.top, "frame position": sheet._adjuster.top,
+             "shortcuts": app._shortcut_editor.top, "rolls": browser.top}
+    for top in shown.values():
+        top.deiconify()
+    _pump(root, 300)
+    app._test_browser = browser
+    return app, root, sheet, shown
+
+
+def test_a_popup_made_as_small_as_it_may_be_loses_no_control(
+        window, tmp_path, monkeypatch):
+    """Stefan, 2026-12-05: made small, "some options disappear ... also in the
+    contact sheet window". Each window now has a smallest size, the widest row
+    that cannot wrap and then the height that needs at that width, and at it
+    every button, tick and box is shown whole."""
+    app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)
+    for name, top in shown.items():
+        assert top.minsize() != (1, 1), name
+        assert _made_as_small_as_may_be(root, top, name) == [], name
+    # the sheet again with the beta switch on, which adds a panel to it
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    _pump(root, 300)
+    assert _made_as_small_as_may_be(root, sheet.top, "sheet, switch on") == []
+    for top in shown.values():
+        top.destroy()
+
+
+def test_every_popup_opens_at_least_as_large_as_it_may_be_made(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)
+    for name, top in shown.items():
+        width, height = top.minsize()
+        assert top.winfo_width() >= width, (name, top.winfo_width(), width)
+        assert top.winfo_height() >= height or (
+            height >= int(top.winfo_screenheight() * windowing.USABLE)), (
+            name, top.winfo_height(), height)
+    for top in shown.values():
+        top.destroy()
+
+
+def test_what_must_stay_is_packed_before_what_gives_way(
+        window, tmp_path, monkeypatch):
+    """Packed last, the buttons were the first thing a short window lost. With
+    the smallest size taken away -- a window manager that does not keep to it
+    -- the buttons are still there, and the table, the list and the picture
+    are what is cut short."""
+    app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)
+    wanted = {"shortcuts": {"Close", "Restore all defaults"},
+              "rolls": {"Close", "Open", "Export ...", "Duplicate", "Delete"},
+              "frame position": {"Done", "Next frame \u25b6",
+                                 "\u25c0 Previous frame", "Scan this frame"},
+              "contact sheet": {"All", "None", "Reset positions", "Close",
+                                "Scan chosen frames"}}
+    for name, top in shown.items():
+        width, height = top.minsize()
+        top.minsize(1, 1)
+        top.geometry(f"{width}x{height - 120}")
+        _pump(root, 250)
+        bottom = top.winfo_rooty() + top.winfo_height()
+        found = set()
+        stack = list(top.winfo_children())
+        while stack:
+            widget = stack.pop()
+            stack.extend(widget.winfo_children())
+            if widget.winfo_class() not in ("TButton", "TCheckbutton"):
+                continue
+            text = str(widget.cget("text"))
+            if text in wanted[name]:
+                found.add(text)
+                assert widget.winfo_ismapped(), (name, text)
+                assert widget.winfo_rooty() + widget.winfo_height() <= bottom, (
+                    name, text)
+        assert found == wanted[name], (name, found ^ wanted[name])
+    for top in shown.values():
+        top.destroy()
+
+
+def test_a_sentence_wraps_to_the_width_of_the_window_it_is_in(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)
+    for name, top in shown.items():
+        wrapped = {"contact sheet": sheet._wrapped,
+                   "frame position": sheet._adjuster._wrapped,
+                   "shortcuts": app._shortcut_editor._wrapped,
+                   "rolls": app._test_browser._wrapped}.get(name)
+        if wrapped is None:
+            continue
+        for width in (top.minsize()[0], top.minsize()[0] + 150):
+            top.geometry(f"{width}x{max(top.winfo_height(), top.minsize()[1])}")
+            _pump(root, 250)
+            for label, _pad in wrapped._labels:
+                assert int(str(label.cget("wraplength"))) < width, (
+                    name, width, label.cget("text")[:30])
+                if label.winfo_ismapped():             # the beta note is not, off
+                    assert label.winfo_reqwidth() <= label.winfo_width(), (
+                        name, width, label.cget("text")[:30])
+    for top in shown.values():
+        top.destroy()
+
+
+def test_the_frame_position_window_asks_for_height_as_its_reading_grows(
+        window, tmp_path, monkeypatch):
+    """Its reading is a sentence that changes with the nudge: a longer one wraps
+    to a line more at the smallest width, and the window's smallest height
+    follows rather than being measured once, on "as surveyed"."""
+    app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)
+    adjuster = sheet._adjuster
+    top = adjuster.top
+    settle = windowing.Wrapped.SETTLE_MS + 400  # measured once it has stopped
+    adjuster.v_read.set("as surveyed")
+    _pump(root, settle)
+    short, narrow = top.minsize()[1], top.minsize()[0]
+    adjuster.v_read.set("a sentence about where the frame will be held. " * 12)
+    _pump(root, settle)
+    assert top.minsize()[1] > short
+    assert top.minsize()[0] == narrow           # the width is the buttons' row
+    adjuster.v_read.set("as surveyed")
+    _pump(root, settle)
+    assert top.minsize()[1] == short            # and a short one gives it back
+    for window_ in shown.values():
+        window_.destroy()
+
+
+def _measures(monkeypatch):
+    """`windowing.keep_whole` as the windows call it, each call's window kept."""
+    calls = []
+    real = windowing.keep_whole
+
+    def counted(top, *args, **kwargs):
+        calls.append(top)
+        return real(top, *args, **kwargs)
+    monkeypatch.setattr(windowing, "keep_whole", counted)
+    return calls
+
+
+def test_a_window_is_measured_once_it_is_laid_out_and_not_as_it_is_built(
+        window, tmp_path, monkeypatch):
+    """The shortcuts took 2.8 s to open measured as they were built, where they
+    take 1.25 s measured after their first layout (demo-gui-tester,
+    2026-12-06); the roll browser and the frame position window paid a tenth of
+    a second each. The sheet is measured at once on purpose: it grows to what it
+    asks and reads the sizes straight away."""
+    app, root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    sheet.top.deiconify()
+    _pump(root, 300)
+    calls = _measures(monkeypatch)
+    app.on_shortcuts()
+    rolls = Path(app.session.rolls)
+    rolls.mkdir(parents=True, exist_ok=True)
+    _walked_folder(rolls, count=3)
+    browser = gui._RollBrowser(app, gui.rolls_on_disk(rolls))
+    sheet.adjust(0)
+    assert calls == []                              # as they are built
+    _pump(root, 300)
+    made = [app._shortcut_editor.top, browser.top, sheet._adjuster.top]
+    assert sorted(map(str, calls)) == sorted(map(str, made))
+    for top in made:
+        assert top.minsize() != (1, 1)
+        top.destroy()
+
+
+def test_the_sheets_footer_count_is_not_measured_again_as_it_changes(
+        window, tmp_path, monkeypatch):
+    """It is written on every step of a slider, and measuring the sheet again
+    costs 0.2-0.3 s: three of them froze a fast drag. The footer cannot be cut
+    off in any case, packed ahead of the body."""
+    app, root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    sheet.top.deiconify()
+    _pump(root, 300)
+    calls = _measures(monkeypatch)
+    for step in range(12):
+        sheet.v_count.set(f"{step} of 6 chosen " + "and so on " * (step % 6))
+        root.update()
+    _pump(root, windowing.Wrapped.SETTLE_MS + 400)
+    assert calls == []
+    sheet.top.destroy()
+
+
+# -- the main window's panes ---------------------------------------------------
+
+
+def _drag(root, pane, index, target):
+    """One divider dragged with the mouse, to `target` along the pane."""
+    horizontal = str(pane.cget("orient")) == "horizontal"
+    here = int(pane.sashpos(index))
+    across = (pane.winfo_height() if horizontal else pane.winfo_width()) // 2
+
+    def at(value):
+        return ({"x": value, "y": across} if horizontal
+                else {"x": across, "y": value})
+    pane.event_generate("<ButtonPress-1>", **at(here + 1))
+    step = (1 if target > here else -1) * max(1, abs(target - here) // 12)
+    for value in range(here + step, target, step):
+        pane.event_generate("<B1-Motion>", **at(value))
+    pane.event_generate("<B1-Motion>", **at(target))
+    pane.event_generate("<ButtonRelease-1>", **at(target))
+    _pump(root, 120)
+
+
+def _opened(window, size="1280x860+20+20"):
+    app, root = window
+    root.deiconify()
+    root.geometry(size)
+    _pump(root, 400)
+    return app, root
+
+
+def _heights(pane):
+    return [pane.nametowidget(name).winfo_height() for name in pane.panes()]
+
+
+def test_no_pane_of_the_main_window_can_be_dragged_to_nothing(window):
+    """Stefan, 2026-12-05: "the windows in the whole window can be ... made so
+    small that you cannot see them". A divider dragged to either end leaves
+    the pane beyond it what its controls ask for, and no less."""
+    app, root = _opened(window)
+    left, right = app._left_least(), app._right_least()
+    start = int(app._outer.sashpos(0))
+    _drag(root, app._outer, 0, 0)
+    if int(app._outer.sashpos(0)) == start != left:
+        pytest.skip("this theme's divider is not taken by a synthetic click")
+    assert int(app._outer.sashpos(0)) >= left
+    _drag(root, app._outer, 0, 5000)
+    assert app._right.winfo_width() >= right
+    _drag(root, app._outer, 0, left + 60)
+    least = (app._preview_least(), app._strip_least(), app._bottom_least())
+    _drag(root, app._right, 0, 0)
+    assert _heights(app._right)[0] >= least[0]
+    _drag(root, app._right, 1, 0)
+    assert _heights(app._right)[1] >= least[1]
+    _drag(root, app._right, 1, 5000)
+    assert _heights(app._right)[2] >= least[2]
+    _drag(root, app._right, 0, 5000)
+    heights = _heights(app._right)
+    assert all(h >= m for h, m in zip(heights, least)), (heights, least)
+
+
+def test_the_main_window_has_a_smallest_size_its_panes_fit_in(window):
+    app, root = _opened(window)
+    width, height = root.minsize()
+    outer, right = app._limits
+    assert width >= outer.smallest() and width >= app._head.winfo_reqwidth()
+    assert height >= app._head.winfo_reqheight() + right.smallest()
+    assert width >= gui._px(900) and height >= gui._px(600)   # as before
+    assert width <= root.winfo_screenwidth() and height <= root.winfo_screenheight()
+    # at that size every control is whole and the log keeps its lines
+    root.geometry(f"{width}x{height}")
+    _pump(root, 400)
+    assert _cut_off(root) == []
+    line = int(app.log.tk.call("font", "metrics", app.log.cget("font"),
+                               "-linespace"))
+    assert app.log.winfo_height() // max(1, line) >= 3, app.log.winfo_height()
+    # and the picture's toolbar, caption and reading are all there
+    for widget in (app._preview_bar, app._preview_notes, app._progress_box,
+                   app.strip):
+        assert widget.winfo_ismapped() and widget.winfo_height() > 1
+    assert app._preview_bar.winfo_height() >= app._preview_bar.winfo_reqheight()
+    assert app._preview_notes.winfo_height() >= app._preview_notes.winfo_reqheight()
+
+
+def test_dividers_restored_from_the_settings_are_held_to_the_least_too(window):
+    app, root = _opened(window)
+    app.remembered["window"] = {"outer": [0], "right": [0, 1]}
+    app._restore_sashes()
+    _pump(root, 250)
+    assert int(app._outer.sashpos(0)) >= app._left_least()
+    heights = _heights(app._right)
+    assert heights[0] >= app._preview_least() and heights[1] >= app._strip_least()
+    app.remembered["window"] = {"outer": [99999], "right": [99999, 99999]}
+    app._restore_sashes()
+    _pump(root, 250)
+    assert app._right.winfo_width() >= app._right_least()
+    assert _heights(app._right)[2] >= app._bottom_least()
+
+
+def test_the_control_column_is_as_wide_as_its_controls_ask(window):
+    """On this display the column's controls ask for 335 pixels where its canvas
+    asked for 262, so the right of every row was cut off at the edge and only
+    scrolled down; the canvas asks for what is inside it now, and the divider
+    cannot go closer."""
+    app, root = _opened(window)
+    canvas, inner = app._column
+    assert canvas.winfo_reqwidth() == inner.winfo_reqwidth()
+    assert app._left_least() >= inner.winfo_reqwidth()
+    assert canvas.winfo_width() >= inner.winfo_reqwidth()
+    assert _cut_off(app._outer.nametowidget(app._outer.panes()[0])) == []
+
+
+def test_the_main_window_shrunk_by_the_window_manager_keeps_its_panes(window):
+    """A window made smaller shared its loss out by weight, down to nothing;
+    each pane is held to its least as the window is resized, not only when a
+    divider is dragged."""
+    app, root = _opened(window)
+    for size in ("1100x700", "1200x640", "1500x860", "1067x600"):
+        root.geometry(size)
+        _pump(root, 300)
+        assert int(app._outer.sashpos(0)) >= app._left_least(), size
+        assert app._right.winfo_width() >= app._right_least(), size
+        heights = _heights(app._right)
+        assert heights[0] >= app._preview_least(), (size, heights)
+        assert heights[1] >= app._strip_least(), (size, heights)
+        assert heights[2] >= app._bottom_least(), (size, heights)
+
+
+#: The two captions the demo-gui-tester found cut off by the pointer's readout,
+#: 2026-12-06: a roll frame's, with how it was held and what the aim said.
+_LONG_CAPTIONS = (
+    "Gold200-03   ·   held 0.4 units off its sheet position after 2 moves"
+    "   ·   aim: base read at both edges, centred at +1.2 units   ·   "
+    "replaced its prescan   ·   read bottom-up, turned upright",
+    "Gold200-11   ·   rotated 90 degrees and flipped   ·   short by "
+    "14.6 units   ·   3 of 4 members agree on the left edge   ·   "
+    "0.21% clipped -- lower the exposure",
+)
+
+
+def _caption_whole(app):
+    """The caption's right edge stops where the readout begins, and no more of
+    it is asked for than is shown."""
+    caption, readout = app._caption, app._readout
+    assert caption.winfo_ismapped() and readout.winfo_ismapped()
+    assert (caption.winfo_rootx() + caption.winfo_width()
+            <= readout.winfo_rootx()), (caption.winfo_width(),
+                                        readout.winfo_rootx())
+    assert caption.winfo_width() >= caption.winfo_reqwidth()
+    assert caption.winfo_height() >= caption.winfo_reqheight()
+    assert app._preview_notes.winfo_height() >= app._preview_notes.winfo_reqheight()
+    assert _cut_off(app._preview_notes) == []
+
+
+def test_a_long_caption_wraps_beside_the_readout_and_is_not_cut_off(window):
+    """The readout sits at the right of the caption's line and, with nothing to
+    wrap, took the caption's place from the right: the end of every long one
+    was cut off (demo-gui-tester, 2026-12-06)."""
+    app, root = _opened(window)
+    short = app._preview_notes.winfo_height()
+    for caption in _LONG_CAPTIONS:
+        app.v_caption.set(caption)
+        _pump(root, 250)
+        _caption_whole(app)
+    # a caption this long takes the line's height with it
+    assert app._preview_notes.winfo_height() >= short
+    # at the smallest the window may be, which is the narrowest the line gets
+    width, height = root.minsize()
+    root.geometry(f"{width}x{height}")
+    _pump(root, 400)
+    for caption in _LONG_CAPTIONS:
+        app.v_caption.set(caption)
+        _pump(root, 250)
+        _caption_whole(app)
+        assert _cut_off(root) == []
+    # and it unwraps again for a short one
+    app.v_caption.set("nothing scanned yet")
+    _pump(root, 250)
+    assert app._preview_notes.winfo_height() <= app._preview_notes.winfo_reqheight()
+
+
+def test_a_longer_caption_moves_the_least_the_picture_pane_may_be(window):
+    """The caption is part of what the picture's pane holds, so the pane's least
+    follows its height, and the window's smallest with it -- rather than the
+    picture giving the extra lines up to nothing. Made with the divider as far
+    up as it goes and the window taller than its new smallest, so that nothing
+    but the pane's own rule can move it: a window made to grow does it too."""
+    app, root = _opened(window)
+    width, height = root.minsize()
+    root.geometry(f"{width}x{min(height + 100, int(root.winfo_screenheight() * windowing.USABLE))}")
+    app.v_caption.set("nothing scanned yet")
+    app._right.sashpos(0, 1)                    # the divider as far up as it goes
+    app._hold_panes()
+    _pump(root, 400)
+    one_line, smallest = app._preview_least(), root.minsize()[1]
+    assert _heights(app._right)[0] == one_line
+    app.v_caption.set(_LONG_CAPTIONS[0] * 3)
+    _pump(root, 500)
+    assert app._preview_least() > one_line
+    assert root.minsize()[1] > smallest                 # the window's smallest follows
+    assert root.winfo_height() > root.minsize()[1]      # and it did not need to grow
+    assert _heights(app._right)[0] >= app._preview_least()   # the pane's least too
+    assert app.canvas.winfo_height() > 1                # the picture is still there
+    app.v_caption.set("nothing scanned yet")
+    _pump(root, 500)
+    assert app._preview_least() == one_line
+    assert root.minsize()[1] == smallest                # and gives it back
