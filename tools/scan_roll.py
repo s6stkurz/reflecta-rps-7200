@@ -59,6 +59,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import sys
 import threading
 import time
@@ -69,12 +70,13 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from rps7200 import export, library, locks, session, storage
+from rps7200 import contact, export, library, locks, session, storage
 from rps7200.awake import KeepAwake
 from rps7200.console import DeferredInterrupt, use_utf8_stdout
 from rps7200.direct import (
     METER_EACH,
-    METER_MODES,
+    METER_FIXED,
+    ROLL_METER_MODES,
     DirectScanner,
     debug_from_env,
     supports_infrared,
@@ -115,6 +117,7 @@ from rps7200.session import (
     name_cut,
     plan_nudges,
     read_approved,
+    read_approved_exposure,
     read_manifest,
     read_walk_prescan,
     recorded_roll_name,
@@ -140,6 +143,32 @@ from rps7200.session import (
 )
 from rps7200.session import rewind as _rewind
 from tools import frame_edges  # noqa: E402  (repo root is on the path above)
+
+
+class _Given(argparse.Action):
+    """Store the value and note that it was typed, so a default is told from
+    a choice: ``--approved`` replays its walk's exposure only where --meter
+    was not."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        namespace.meter_given = True
+
+
+def parse_exposure_scale(text: str) -> tuple[float, float, float]:
+    """``R,G,B`` (commas or spaces) as three positive finite numbers.
+
+    Raises ValueError, in words. tools/scan.py reads the same text without
+    this check, one value or several; a roll takes three exactly."""
+    try:
+        parts = [float(v) for v in text.replace(",", " ").split()]
+    except ValueError:
+        parts = []
+    if len(parts) != 3 or not all(math.isfinite(v) and v > 0 for v in parts):
+        raise ValueError(
+            f"--exposure-scale {text!r}: three positive numbers, R,G,B -- "
+            "for instance 1.4,1.2,1.6")
+    return parts[0], parts[1], parts[2]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -246,11 +275,23 @@ def build_parser() -> argparse.ArgumentParser:
                          "still calibrates first, so a 6-frame strip is about "
                          "6 minutes; the run says its own estimate before it "
                          "opens the scanner")
-    ap.add_argument("--meter", choices=METER_MODES, default=METER_EACH,
+    ap.add_argument("--meter", choices=ROLL_METER_MODES, default=METER_EACH,
+                    action=_Given, dest="meter",
                     help="'each' re-meters every frame, as CyberView does; "
                          "'once' meters the first picture and holds it, which "
                          "keeps the roll internally consistent and saves ~45 s "
-                         "a frame; 'none' scans at the device's own settings")
+                         "a frame; 'none' scans at the device's own settings; "
+                         "'fixed' (beta) scans every frame at "
+                         "--exposure-scale, with no metering at all (with "
+                         "--approved, the exposure its approved.json "
+                         "decided, unless --meter or --exposure-scale say "
+                         "otherwise)")
+    ap.add_argument("--exposure-scale", default=None, metavar="R,G,B",
+                    help="(beta) with --meter fixed: the three scales of the "
+                         "scanner's own exposure every frame is scanned at, "
+                         "as they are sent -- what the contact sheet shows. "
+                         "Blue's exposure is held at the scanner's shortest "
+                         "and its gain lowered where it asks less")
     ap.add_argument("--film", default=None,
                     choices=["negative", "positive", "kodachrome", "bw"],
                     help="what is in the transport, for metering (default: "
@@ -318,6 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--max-failures", type=int, default=3,
                     help="consecutive failed frames before the roll gives up")
     ap.add_argument("-v", "--verbose", action="store_true", default=True)
+    ap.set_defaults(meter_given=False)
     return ap
 
 
@@ -1161,6 +1203,84 @@ def say_roll_estimate(args: argparse.Namespace, held=()) -> float:
         warn=lambda m: print(m, file=sys.stderr, flush=True))
 
 
+def _refuse_past_the_timer(ap: argparse.ArgumentParser, values) -> None:
+    """A scale whose count passes the 16-bit timer's 65535 is refused here,
+    before the device opens, against the device's usual base
+    (`_Driver.BASE_EXPOSURE`): past it the timer wraps and the pass
+    comes out darker, not brighter. The driver holds the same line against
+    the base it reads, once it is open."""
+    for name, scale, base in zip("RGB", values, _Driver.BASE_EXPOSURE):
+        if scale * base > 65535 + 0.5:
+            ap.error(f"--exposure-scale {name} x{scale:g} of {base} is "
+                     f"{scale * base:.0f} counts, past the 16-bit timer's "
+                     "65535, where it wraps and the pass comes out darker, "
+                     "not brighter")
+
+
+def settle_exposure(ap: argparse.ArgumentParser, args: argparse.Namespace,
+                    block: dict | None, source: Path | None) -> None:
+    """How this roll is metered, once --meter, --exposure-scale and the
+    ``exposure`` block of the walk's approved.json (``block``, from
+    ``source``) have all been heard: sets ``args.meter`` and
+    ``args.exposure_values`` (R, G, B, or None) and ``args.exposure_decision``
+    (the block, or None), and says what was used.
+
+    The flags win. A block is replayed only where --meter was not given,
+    or was ``fixed`` with no --exposure-scale; --meter each|once|none, or
+    --exposure-scale, leaves it alone and says so. Refused through
+    ``ap.error``, before the device opens, where ``fixed`` has no scales, or
+    where a replayed block was decided for another film or another channel
+    count than this run's -- its blue gain and ceilings are for those.
+    """
+    values = getattr(args, "exposure_values", None)
+    args.exposure_decision = None
+    if values is not None:
+        _refuse_past_the_timer(ap, values)
+        if block is not None:
+            print(f"--exposure-scale given: the exposure decided in {source} "
+                  "is not used")
+        return
+    replay = block is not None and (not args.meter_given
+                                    or args.meter == METER_FIXED)
+    if block is not None and not replay:
+        print(f"{source} decided a fixed exposure, and --meter {args.meter} "
+              "was given: metering as asked, not at that exposure")
+    if not replay:
+        if args.meter == METER_FIXED:
+            ap.error("--meter fixed scans every frame at an exposure chosen "
+                     "beforehand and none was given: add --exposure-scale "
+                     "R,G,B"
+                     + (f", or decide one on the contact sheet, whose "
+                        f"approved.json {source} then carries"
+                        if args.approved else ""))
+        return
+    assert block is not None
+    for key, now, name in (("film", args.film, "film"),
+                           ("infrared", bool(args.ir), "infrared")):
+        decided = block.get(key)
+        if decided is not None and (decided != now if key == "film"
+                                    else bool(decided) != now):
+            shown = (decided if key == "film"
+                     else "with infrared" if decided else "without infrared")
+            ap.error(
+                f"{source} decided its exposure for {name} {shown}, and this "
+                f"run is {args.film} film"
+                f"{' with infrared' if args.ir else ' without infrared'}: its "
+                "ceilings and blue's gain are for that. Give the same "
+                f"{'--film' if key == 'film' else '--ir'}, or --meter fixed "
+                "--exposure-scale R,G,B of your own")
+    args.meter = METER_FIXED
+    args.exposure_values = tuple(float(v) for v in block["scales"])
+    _refuse_past_the_timer(ap, args.exposure_values)
+    args.exposure_decision = dict(block)
+    gain = block.get("blue_gain")
+    print(f"scanning every frame at the exposure {source} decided "
+          f"({block.get('rule') or 'no rule named'}): "
+          f"x{'/'.join(f'{v:g}' for v in args.exposure_values)}"
+          + (f", blue's gain lowered to {gain}" if gain is not None else "")
+          + ", with no metering")
+
+
 def _asked_for(args: argparse.Namespace) -> dict:
     """This run's request under the names a roll's settings use, for
     holding it to the frames its roll took (`session.settings_differ`)."""
@@ -1226,6 +1346,24 @@ def _main(locked: contextlib.ExitStack) -> int:
         ap.error("--trust-unconfirmed needs --approved: it says which of a "
                  "walk's proposals a roll held to them may move the film on, "
                  "and without --approved nothing is held")
+    # The exposure of a fixed roll, whatever can be said before a walk is
+    # read. `--meter fixed` with nothing to scan at is refused here, and
+    # --exposure-scale beside any other meter, which would be ignored.
+    args.exposure_values = None
+    if args.exposure_scale is not None:
+        if args.meter != METER_FIXED:
+            ap.error(f"--exposure-scale needs --meter fixed: this roll is "
+                     f"metered {args.meter!r}, which would meter every "
+                     "frame and ignore it")
+        try:
+            args.exposure_values = parse_exposure_scale(args.exposure_scale)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if (args.meter == METER_FIXED and args.exposure_values is None
+            and not args.approved):
+        ap.error("--meter fixed scans every frame at an exposure chosen "
+                 "beforehand and none was given: add --exposure-scale R,G,B, "
+                 "or --approved a walk whose approved.json decided one")
     if args.no_shading and args.correct:
         # The frame-edge members were fitted on shading-corrected prescans;
         # moving film on readings of striped ones is unmeasured (Stefan's
@@ -1426,6 +1564,24 @@ def _main(locked: contextlib.ExitStack) -> int:
                   "positions were proposed as that", file=sys.stderr)
         if args.ir and not supports_infrared(args.film):
             _refuse_infrared(ap, args.film)
+    # The fixed exposure, or the walk's, or none: before any device opens.
+    block = block_from = None
+    if args.approved:
+        block_from = Path(args.positions or args.approved)
+        try:
+            block = read_approved_exposure(block_from, say=print)
+        except ValueError as exc:
+            if args.meter_given or args.exposure_values is not None:
+                print(f"warning: {exc}; --meter {args.meter} was given, so "
+                      "it is not used", file=sys.stderr)
+            else:
+                ap.error(f"{exc}. Fix it, or give --meter and --exposure-"
+                         "scale of your own")
+    settle_exposure(ap, args, block, block_from)
+    if args.meter == METER_FIXED:
+        # Beta (Stefan's call, 2026-12-05), said before the device opens as
+        # the window says it in its question.
+        print(contact.BETA_ROLL)
     if args.prescan_dpi is None:
         args.prescan_dpi = 300
     # Said before the device opens, not frame by frame after: at a prescan
@@ -1748,6 +1904,11 @@ def _main(locked: contextlib.ExitStack) -> int:
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "settings": {
             "dpi": args.dpi, "infrared": args.ir, "meter": args.meter,
+            # What a fixed roll was scanned at, and as it was decided; nothing
+            # for the others, whose settings are as they were.
+            **({"exposure_scale": list(args.exposure_values),
+                "exposure": args.exposure_decision}
+               if args.meter == METER_FIXED else {}),
             "film": args.film, "dry_run": args.dry_run,
             "start_at": args.start_at, "frames": args.frames,
             "only": list(args.only) if args.only is not None else None,
@@ -2304,6 +2465,9 @@ def _main(locked: contextlib.ExitStack) -> int:
                 fast_infrared=args.fast_ir and args.ir,
                 film=args.film,
                 meter=args.meter,
+                exposure_scale=(args.exposure_values
+                                if args.meter == METER_FIXED else None),
+                exposure_decision=args.exposure_decision,
                 prescan_resolution=args.prescan_dpi,
                 # The film is on this frame now; the roll counts from it, so
                 # an index is a transport position and a number is that + 1.

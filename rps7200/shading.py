@@ -32,6 +32,7 @@ and sanei_pieusb_correct_shading (pieusb_specific.c:1207).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -327,3 +328,76 @@ def apply_shading(
         out[:, : loc.size, c] = vals.astype(image.dtype)
 
     return out, report
+
+
+def dark_floor(reference: ShadingReference, channel: int, width: int,
+               mask: bytes | None = None) -> np.ndarray:
+    """Per-column dark offset, or zero where the reference has only one point.
+
+    In the reference's own 16-bit counts, whatever depth a pass is at: scale
+    it with the pass's maxval where a pass narrower than that is meant
+    (:func:`scale_exposure` does).
+
+    Column *j* of a pass is not column *j* of the reference: the reference spans
+    the whole CCD, and below native resolution the pass reads only the elements
+    its mask marks. So the dark offset is looked up exactly as `apply_shading`
+    looks it up, through `build_width_to_loc`. Indexing it by output column
+    held every column's floor at another element's dark offset -- which varies
+    12-15% from one element to the next -- and so added a column pattern of
+    ``(k - 1)`` times the difference to every simulated pass.
+    """
+    out = np.zeros(width)
+    if channel not in reference.dark:
+        return out
+    loc = (np.arange(min(width, reference.pixels_per_line)) if mask is None
+           else build_width_to_loc(bytes(mask), width))
+    out[:loc.size] = reference.dark[channel][loc]
+    return out
+
+
+def scale_exposure(
+    image: np.ndarray, reference: ShadingReference | None,
+    k: Sequence[float], mask: bytes | None = None,
+    columns: np.ndarray | None = None,
+) -> np.ndarray:
+    """Simulate the same frame taken at ``k[c]`` times the exposure.
+
+    The physical model, not a multiply::
+
+        raw' = (raw - dark) * k + dark
+
+    The dark offset is the sensor's floor and does not scale with exposure;
+    the signal above it is linear in it (r^2 = 0.99995-0.99998 over a 4x
+    range). ``dark`` is the reference's own per-column dark, looked up as the
+    correction looks it up (:func:`dark_floor`), and scaled to the image's
+    depth the way :func:`apply_shading` scales it. None, or a channel the
+    reference has no dark for, is a floor of zero -- which is also what a
+    picture stored already corrected has.
+
+    ``columns`` says which column of the reference each column of ``image``
+    shows, for a picture sampled from a wider one; None is one to one.
+
+    Clipped at the image's own rail, not at 16 bits: an 8-bit array handed a
+    16-bit ceiling wraps on the cast instead of clipping. A channel with
+    ``k`` of exactly 1 is left as it is -- through the float round trip a
+    fractional dark can move a sample by one count at ``k`` of 1 -- and so is
+    a channel ``k`` has no entry for. ``k`` is per channel, in the image's
+    order.
+    """
+    rail = float(np.iinfo(image.dtype).max)
+    depth_scale = rail / 65535.0
+    out = image.copy()
+    stored_width = (int(np.max(columns)) + 1 if columns is not None
+                    and np.size(columns) else image.shape[1])
+    for c in range(min(image.shape[2], len(k))):
+        if k[c] == 1.0:
+            continue
+        floor = (dark_floor(reference, c, stored_width, mask)
+                 if reference is not None else np.zeros(stored_width))
+        if columns is not None:
+            floor = floor[columns]
+        dark = (floor * depth_scale)[None, :]
+        vals = (image[..., c].astype(np.float64) - dark) * k[c] + dark
+        np.clip(vals, 0, rail, out=vals)
+        out[..., c] = vals.astype(image.dtype)
+    return out

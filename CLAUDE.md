@@ -540,6 +540,13 @@ reader the device's 860 never gets past. A resolution none of them sizes is
 refused by the stand-in where the driver sends MODE SELECT, through the
 failed-job path. The 7200 dpi row is documented, not measured.
 
+A stored picture is the film at the device's **base exposure**, and a pass
+takes it by the exposure it is asked for over that base -- about the source's
+own dark, clipped at the rail, with blue's floor, gain and the RGBI headroom
+from `DirectScanner` -- recorded as `demo_fit["exposure"]`. At the default
+exposure, unmetered, a pass is still the stored bytes; a metered one is not,
+and the tour replays `demo_fit["exposure"]` before it calls a pass bit-true.
+
 `make run-demo` and `make run-sheet` are the exercises. Anything they cannot
 reach is untested with no device on the bus.
 
@@ -1003,8 +1010,12 @@ It needs a power cycle afterwards, so avoid these:
   only re-exports it -- when the commands sent to the device change,
   including an edge-reader change that alters which SLIDEs an aiming walk
   sends (or a roll held to the positions it proposes) — not for other
-  host-side work, which is re-runnable from raw bytes. It is 16 as of
-  2026-10-13: a roll's aim budget is net and signed and counts on from its
+  host-side work, which is re-runnable from raw bytes. It is 17 as of
+  2026-12-04: a roll can be scanned at one exposure chosen on the contact
+  sheet (meter `fixed`), which sends no metering probes and writes the
+  exposure and blue's gain as decided -- and the sheet's look prescan, a
+  16-bit pass at that exposure -- while the others send what they did. 16
+  (2026-10-13): a roll's aim budget is net and signed and counts on from its
   walk's aims, a sub-frame move goes one frame at most, an aiming walk does
   not move on a doubted reading, `scan_roll --approved` holds unreviewed
   proposals at 0 unless `--trust-unconfirmed`, and a blank place is skipped
@@ -1090,6 +1101,120 @@ It needs a power cycle afterwards, so avoid these:
   settings the latest run writes. That bookkeeping never costs a reading:
   what it cannot keep it says in `record_error`.
   A change here that alters which SLIDEs follow moves `PROTOCOL_REVISION`.
+
+### A roll scanned at one exposure: the contact sheet
+
+Meter `fixed` (`protocol.METER_FIXED`) scans **every frame at one exposure
+chosen on the contact sheet**: no metering probe, each frame takes
+`Roll.exposure_scale` (R, G, B scales of the base exposure) with blue's lowered
+gain written as decided. It is **kept out of `METER_MODES`** -- the window's
+meter box and `scan_roll --meter` still offer `each|once|none` -- and is in
+`ROLL_METER_MODES`, what a `Roll` accepts; `fixed` without scales, or scales
+with another mode, is refused in words before the film moves. Ceilings, lock,
+blue's floor and gain and the RGBI headroom are the `DirectScanner.metering_*`
+helpers `auto_exposure` and `rps7200/contact.py` both call. The record each
+frame is filed with has no `rounds` or `levels` and is not "metered" to
+`library.signature` (`exposure_was_metered`): two rolls at different exposures
+are not one scan.
+
+The sheet's switch, **"meter all frames the same"**, shows every frame as the
+print that exposure makes, through **one log mapping for the whole roll,
+frozen at the default exposure**, so a slider shifts every frame alike and the
+casts and density differences stay (`preview.render`'s per-frame stretch takes
+them off). Four sliders (overall +/-3 stops, channels +/-1.5, in twelfths)
+**read like a print editor, so on a negative or black and white the scan moves
+the other way** (`contact.print_sign`). A rule -- `median`, `mean`, `none clip`
+-- sets the default from **every non-blank walked frame, ticked or not**. A
+frame is **over** where more than 0.5% of its metering slice would sit at the
+rail in any channel, **thin** where a channel's 99.5th percentile would fall
+below 0.40 *while it could give more*; a channel held at the timer's top or
+black and white's cap is said in the caption only. Marked frames get a red
+wash, the pixels that would clip go solid red, the caption says why.
+**Over is judged where the sensor clipped**, on the prescan's raw rail
+(`contact.rail_fractions`), not on the corrected picture, which `apply_shading`
+dims (`headroom_scale`, down to x0.5) wherever a pass has pixels at the rail: a
+look with 56.6% of its blue clipped read "none over" at 0.999. A sample already
+at the rail where it was read stays counted at any exposure (Stefan,
+2026-12-04), and a frame with no raw is judged on its corrected picture and
+says so.
+`approved.json` carries an `exposure` block (`session.APPROVED_EXPOSURE_KEYS`,
+`session.read_approved_exposure`; a reopened sheet starts from it).
+`tools/scan_roll.py --meter fixed --exposure-scale R,G,B` scans at one;
+`--approved` replays the block unless `--meter` says otherwise, and refuses
+another film or infrared than it was decided for.
+
+**"Prescan again at this exposure"** is a job of its own, `session.Look`, not a
+flag on `Roll`: whole-frame moves only (no sub-frame SLIDE, hold or edge
+reading), each ticked frame's prescan taken at the roll's exposure in 16-bit
+RGB (`contact.look_scales`; with infrared, the RGB equivalent of the scan's
+blue). It writes **nothing in the strip folder** (`folder_in_use` would call it
+in use) and files each prescan raw in the library, `roll_membership` kind
+`session.LOOK_KIND` ("look prescan"), found by `session.look_prescans`. The
+default exposure keeps coming from the first walk's 8-bit prescans.
+
+**Unmeasured.** The prediction was measured on the 2026-09-20 ladder
+(`tools/contact_ladder.py`; 4 of its 15 frames carry ladders): median level
+error about 1%, 95th percentile about 7%, from a 16-bit or an 8-bit rung; blue
+2.4% at the median from an 8-bit prescan at the base exposure, 0.5% from a
+16-bit rung. **No rung clips**, so the clipped fraction behind the red marks is
+not measured. The RGBI blue headroom is the film's constant, not a frame's --
+and on real film it is not even that (below). A fixed roll has run on the
+scanner (2026-12-05, below); **the look walk has not**, and its first run is an
+"ask Stefan first" run.
+
+**Beta** (Stefan's call, 2026-12-05) -- **all of it**: the switch, its rules and
+sliders, the red marks, the look and meter `fixed`. The program says so wherever
+it offers or runs it, in words kept once (`contact.BETA_*`): a BETA badge beside
+the switch, on or off, and a note in its panel (`l_badge`, `l_beta`); a
+paragraph in the roll's and in the look's question and a line in the log once
+either is confirmed; and `tools/scan_roll.py --meter fixed`, in its help and in
+one printed line before the device opens. **Claude: describe it as beta, never
+as done.** Nothing is hidden or removed: it stays in the window, off by
+default.
+
+Why. The one real-film check, 2026-12-05: a strip of six frames of colour
+negative, 600 dpi RGBI, scanned four times on one calibration -- per-frame
+metering, then the sheet's median, mean and none clip -- 24 entries in
+`library/` and the roll `rolls/2026-12-05-113528/strip-01`. **Stefan inverted
+all four with NegPy and the pictures came out the same, exactly or almost, so
+for how he uses the scans it is neither a good nor a bad way to scan.** What
+was measured anyway, which is the reason to keep it and not to build further on
+it yet:
+
+- Six frames took 10:50 metered per frame and 6:04-7:26 fixed, 31-44% less:
+  no probe passes. Nothing at the rail at none clip; 0.3-0.5% of green in
+  frame 5 at median and mean; per-frame metering put frames 1, 3 and 6 at the
+  rail, so the correction dimmed those pictures 4%, 3% and 7%.
+- `tools/contact_check.py <strip folder>` (offline, opens no device, `--json
+  out.json`) reads a strip's walk, its looks and its fixed scans from the
+  library and prints predicted against measured level and clipping per frame
+  and channel, and whether the verdicts agree. On `rolls/2026-12-05-113528/
+  strip-01`, the none clip scans against their walk: over/not-over right on 6
+  of 6, green within 3%, red 5-8% high, blue 3-14% low. It printed "poor" for
+  the next finding, not for the prediction.
+- **Blue in an RGBI pass is not proportional to its exposure.** It behaves as
+  `(counts + c0)`, and `blue_rgbi_headroom`'s one constant is off by -22 to +18%
+  across the exposures these scans used; `c0` is about twice what 83 older
+  entries give. The sheet's blue, the look's RGB equivalent of it and
+  `auto_exposure` all inherit it: metering's blue landed 0.60-0.84 against its
+  0.80 aim, and a blue it set cannot be recovered from the counts a record keeps
+  (red and green are proportional to 1.5%). A blue ladder is the measurement
+  (scanner time: ask first).
+- **`framing.film_bounds` depends on the exposure it reads.** One of the 24 scans
+  (frame 3, none clip, the dimmest) came out with a metering slice of 4-71% of
+  the rows where its walk prescan and the other 23 had 5-95%, so the tool
+  called it thin (blue 0.38, against 0.58 on the walk's rows). Only judging is
+  affected, no picture; but the sheet reads a look the same way
+  (`contact.frame_stats` takes its own `metering_slice`), so a look can mark a
+  frame wrongly. A look should be read on the walk's rows and columns for that
+  place; not built.
+- Not measured: whether the "over" marks and red pixels catch a frame that
+  really clips (the most any of the 24 clipped was 0.54% of green); the look on
+  the scanner at all; slides and black and white; 3600 dpi and up, where what a
+  dense frame's lower exposure costs in noise (+2-3% on average, 9% in the
+  worst frame and channel, at 600 dpi) has not been measured.
+- The delivered TIFFs carry no exposure, in the pixels or in a tag: it is in
+  `roll.json` and the library entries.
 
 ## Never commit
 

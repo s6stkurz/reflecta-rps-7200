@@ -91,6 +91,113 @@ Found by its review and its tools; none makes a frame land somewhere wrong.
   than moving it wrongly. Re-run `tools/registration_margin.py --holds` once
   such film is in the library; it reports both tests' margins.
 
+### Left open by the common exposure sheet, 2026-12-04 (`feat/common-exposure-sheet`)
+
+The sheet's "meter all frames the same", meter `fixed` and the look walk
+(CLAUDE.md, *A roll scanned at one exposure*). Built and run on the demo
+stand-in only; nothing below has touched the scanner.
+
+- **The clipped fraction behind the red marks is unmeasured.** The prediction
+  was measured on the 2026-09-20 ladder (`tools/contact_ladder.py`: median
+  level error about 1%, 95th percentile about 7%, blue 2.4% at the median from
+  an 8-bit prescan at the base exposure), but **no rung of that ladder clips**,
+  so the rail columns of its table read 0.00 pt (0.01 at the 95th) and
+  "over/not-over agrees on 100%" holds trivially. *Needs:* a ladder whose upper rungs reach the rail on
+  a frame or two (it costs scanner time: ask first), then
+  `tools/contact_ladder.py` again. Until then the 0.5% line (`OVER_CLIPPED`)
+  and a mark's red pixels are a prediction nobody has compared with a pass.
+- **The first look walk has not run on the scanner; a fixed roll has**
+  (2026-12-05: four runs of one six-frame colour-negative strip at 600 dpi;
+  CLAUDE.md, *Beta*). A look is an "ask Stefan first" run: a walk's cost (its
+  confirmation gives the time) at an exposure of its own. What to look at the
+  first time: that `tools/library.py verify` passes the look's entries, that a
+  look whose blue the timer caps says so in its question, and
+  `tools/contact_check.py` on the strip afterwards, which reads the look
+  against the walk's prediction.
+- **The RGBI blue headroom is the film's constant, not each frame's**
+  (`blue_rgbi_headroom`: 4.98-5.02 on colour negative, ~9.6 on black and
+  white, 17.7-20.4 on a slide). Both the sheet's blue and the look's RGB
+  equivalent of it (`contact.look_scales`) use it. Whether it moves from one
+  frame to the next is unmeasured; a frame that departs from it is scanned at
+  the sheet's exposure all the same.
+- **The default exposure comes from every non-blank walked frame, ticked or
+  not** (`_ContactSheet._walked`): ticking a frame to scan it must not move
+  the exposure of the frames beside it. The alternative -- the default from the
+  ticked frames only, so a keeper strip is exposed for its keepers -- is
+  Stefan's call and was not asked.
+- **A resumed fixed roll is not resumed fixed from the Roll button.** What is
+  true, by reading the code and not run: a reopened sheet gets its exposure
+  back from `approved.json`'s `exposure` block, else the sheet's saved state,
+  else the roll's own settings (`common_from_settings`), and the sheet's
+  "Scan chosen frames" with the switch on commissions `fixed` again. The
+  window's own meter box is not given `fixed` (`restorable` drops it) and
+  `exposure_scale` is in neither `RESTORABLE` nor `ROLL_CONTROLS`, so the Roll
+  button, which builds its `Roll` from the box (`meter=self.v_meter.get()`), would
+  scan the remaining frames metered as the box says. *Proposal:* say so in the
+  Roll button's question where the strip was scanned `fixed`.
+- **`make run-sheet` on a strip outside the window's rolls refuses the look
+  button on press**, not before: the button is offered wherever an exposure is
+  decided and `on_look_chosen` says "not under this window's rolls folder ...
+  nothing was moved" (a strip shown from outside is refused everything that
+  writes, and a look is filed under its folder's walk). *Proposal:* say it
+  beside the button.
+- **Metering has the blind spot the sheet had: it reads the rail on the
+  corrected picture.** `auto_exposure` (`rps7200/direct.py`, `clipped =
+  [level >= 0.999 ...]`) takes a probe's levels from corrected pixels, and a
+  probe whose raw reached the sensor's rail is dimmed by `apply_shading`
+  (`headroom_scale`, down to x0.5) to 0.76-0.88 -- where metering reads
+  "near target", not "clipped", and does not retreat. **Unmeasured on a real
+  scan and not changed here**: the sheet's fix (`contact.rail_fractions`,
+  2026-12-04) touched nothing that is sent to the device. *Needs:* an offline
+  look through the stored probes (`extra.commands`, the entries tagged
+  `probe`), re-corrected with their own `shading.npz`, for any whose raw
+  clipped while metering called it unclipped; only then a change, which would
+  move `PROTOCOL_REVISION`.
+- **The demo's contact sheet floods red, and is left so.** Its walk prescans
+  are an RGBI entry's planes, so their blue is about 5x a real RGB
+  prescan's and already ~30% at the rail at scale 1.0 (the stand-in is fed
+  that; nothing in the sheet is wrong). Stefan's call, 2026-12-04: leave the
+  demo as it is and decide after the sheet has been seen on real film.
+- **Beta, 2026-12-05 -- what would take the label off** (CLAUDE.md, *Beta*):
+  - *A blue ladder* on one frame (scanner time: ask first), to pin the law
+    blue's RGBI response follows -- on that strip about `(counts + c0)`, with
+    `c0` twice what 83 older entries give -- and then `blue_rgbi_headroom`,
+    the sheet's blue, `contact.look_scales` and `auto_exposure`'s blue changed
+    together. The last moves `PROTOCOL_REVISION`.
+  - *Read a look on its walk's region.* `contact.frame_stats` takes its own
+    `metering_slice`, which `film_bounds` makes depend on the exposure (one
+    scan of 24 came out 4-71% of the rows against 5-95%): hand the look's
+    stats the walk's slice for that place, in fractions of the picture.
+    `auto_exposure` takes its slice from its probe the same way and did not
+    misfire on that strip; unmeasured beyond it.
+  - *Exposure in the delivered file.* A TIFF tag or a sidecar for the scales,
+    counts and blue's gain, so a file says what it was exposed at.
+  - *An "over" mark against a frame that really clips*, and the look on the
+    scanner: the two things the label says were never tried.
+- **`make all` overwrites `calibration/shading.npz`** (found 2026-12-05; it
+  happened 2026-12-04 at 22:29Z). `tests/test_session.py` builds `Calibrate()`
+  with its default `reference="calibration/shading.npz"`, relative to the
+  working folder, in several tests (among them
+  `test_two_walks_are_two_strips_of_one_roll_numbered_across_it` and the
+  `_device_session` helper), so a full run writes a pytest temp reference into
+  the checkout's real cache. *Fix, on its own `fix/` branch:* `tmp_path`
+  references for those tests, and a guard in `tests/conftest.py` that fails a
+  test whose run changes the checkout's cache. Until then, copy
+  `calibration/shading.npz` and `shading.npz.json` aside before a `make all`
+  and put them back after. (It happened again 2026-12-05 20:30; restored from
+  the copy, reference `fe9f1608...`.)
+- **`storage.missing_root` can call a folder "a file, not a folder"** (found
+  2026-12-05: `tests/test_demo.py::test_a_demo_prescan_is_filed_as_what_it_is`
+  failed once in a loaded full run, 1 of 4,099, and passes alone). It looks
+  with `_is_dir(path)`, then with `path.exists()`; a folder made by another
+  thread between the two looks -- two prescans filing into a library that is
+  not there yet, the second job's pre-flight against the first's filing --
+  reads as a file. Reproduced with a simulated race. *Fix, on its own `fix/`
+  branch:* look at `_is_dir(path)` again after `exists()` and only then say
+  "file"; a test that makes the folder between the two looks. `require_dir`
+  has the same two looks (nothing makes the output folder during a job, so it
+  does not race there).
+
 ### Found by the demo-gui-tester, 2026-09-30
 
 Left open when `fix/gui-tour-findings` was merged. Each was seen in the demo

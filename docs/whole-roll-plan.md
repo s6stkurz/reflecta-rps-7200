@@ -550,3 +550,56 @@ with a reference measured in 16-bit units — subtracting its dark half drove ev
 zero. Nothing called `prescan()` before, so it had never bitten. It was off there for a
 time; `apply_shading` now scales the reference down to the pass's own depth first (see
 `docs/7200dpi-plan.md`), and `prescan()` asks for the correction like every other pass.
+
+## One exposure for the whole roll
+
+**Why.** A roll metered `each` has no common exposure: every frame is metered
+to the same 0.80 target, so no two are scanned alike, and the casts and
+density differences between frames -- what a darkroom contact sheet is read
+for -- are metered away. `once` meters the first frame only, and nothing let the operator
+choose. The contact sheet's stretch showed the same thing in the picture:
+`preview.render` stretches each thumbnail to its own 0.5 and 99.5 percentiles.
+
+**What the sheet does** (`rps7200/contact.py`, `tools/gui.py`; branch
+`feat/common-exposure-sheet`). Its switch "meter all frames the same" decides
+one exposure from the walk's 300 dpi prescans -- by a rule (`median`, `mean`,
+`none clip`) over every non-blank walked frame, then four sliders on top, read
+like a print editor, so a negative's scan moves against the slider -- and
+shows every frame as the print that exposure makes, through one log mapping
+frozen at the default exposure. Frames it would spoil carry a red wash and
+solid red where they would clip, with the reason in the caption. Scanning the
+chosen frames with the switch on commissions meter `fixed`: no metering probe,
+every frame at those scales and blue's lowered gain
+(`PROTOCOL_REVISION` 17), the decision kept in `approved.json`'s `exposure`
+block and replayable by `tools/scan_roll.py --meter fixed --exposure-scale
+R,G,B` or `--approved`. "Prescan again at this exposure" (`session.Look`)
+walks the strip again by whole frames and takes each ticked frame at that
+exposure in 16 bits, filed in the library as look prescans, so the verdicts can
+rest on a measurement instead of a prediction from the 8-bit walk.
+
+**What was measured.** The prediction is the prescan times `k / taken`,
+clipped at the rail -- the sensor is linear to under 1%
+(`docs/exposure-negative-plan.md`). `tools/contact_ladder.py` predicts each
+rung of the 2026-09-20 exposure ladder (4 of its 15 negatives carry ladders,
+x0.55 to x1.15 of the metered exposure) from the dimmest one: the error in the
+99.5th percentile is a median of about 1% and a 95th percentile of about 7%,
+from a 16-bit rung or an 8-bit one, and over/not-over agrees on every reading.
+From an 8-bit prescan at the base exposure, where blue sits near 0.06, blue's
+median error is 2.4% (0.5% from a 16-bit rung): the posterisation the look
+walk exists to remove.
+
+**What is not.** No rung of that ladder clips, so the clipped fraction behind
+the red marks -- and the agreement on over/not-over, which is then trivial --
+is unmeasured. The look walk has never run on the scanner.
+The RGBI blue headroom is the film's constant (`blue_rgbi_headroom`), not
+measured per frame. Whether a fixed roll's files invert with one setting
+downstream is Stefan's judgement on the first real roll, by eye.
+
+**Status, 2026-12-05: beta.** A fixed roll has run: one strip of six frames of
+colour negative at 600 dpi, scanned four times (per-frame metering, median,
+mean, none clip). Stefan inverted all four with NegPy and they came out the
+same, or almost, so for how he uses the scans it is neither better nor worse;
+the whole feature is marked beta in the program. What the four also showed --
+blue's RGBI response is not proportional to its exposure, a look can be read on
+a different part of the frame than its walk, a fixed exposure is 31-44% faster --
+is in CLAUDE.md, *Beta*, and what would take the label off is in `TODO.md`.

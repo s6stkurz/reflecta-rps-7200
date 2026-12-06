@@ -51,7 +51,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rps7200 import (                                     # noqa: E402
-    export, hostload, library, locks, preview, settings, shortcuts, storage,
+    contact, export, hostload, library, locks, preview, settings, shortcuts,
+    storage,
 )
 from rps7200.console import (                             # noqa: E402
     ConsoleClose,
@@ -63,6 +64,7 @@ from rps7200.console import (                             # noqa: E402
 from rps7200.direct import (                              # noqa: E402
     FILM_BW,
     FILM_TYPES,
+    METER_FIXED,
     METER_MODES,
     DirectScanner,
     supports_infrared,
@@ -117,6 +119,7 @@ from rps7200.session import (                              # noqa: E402
     UNFILED,
     Approved,
     Calibrate,
+    Look,
     Move,
     Prescan,
     Result,
@@ -147,6 +150,7 @@ from rps7200.session import (                              # noqa: E402
     highest_given,
     legacy_shift,
     listed_strips,
+    look_prescans,
     manifest_settings,
     new_roll_name,
     number_spans,
@@ -160,6 +164,7 @@ from rps7200.session import (                              # noqa: E402
     plausible,
     prescan_arrangement,
     read_approved,
+    read_approved_exposure,
     read_index,
     read_manifest,
     read_walk_prescan,
@@ -801,6 +806,15 @@ class ScannerGui:
         #: still holds. Kept rather than read again each time, so a walk
         #: written over since is seen as another walk, not taken for this one.
         self._walk_seen: tuple[str, str] | None = None
+        #: The sheet's looks (`SheetLook`) by place, with the walk and folder
+        #: they are of (`_looks_now`): a look prescan taken again over the
+        #: strip, kept here because the sheet that shows it is a window that
+        #: closes. Another walk's are dropped, never shown on this one.
+        self._looks: dict[int, SheetLook] = {}
+        self._looks_of: tuple[str, str] | None = None
+        #: Whether the job running is a look (`Look`): its end is no roll's
+        #: and no walk's (`_look_ended`).
+        self._look_running = False
         #: The roll name this window last put in the roll box itself -- a
         #: new roll's generated name, a reopened roll's folder. A fresh walk
         #: with that still in the box is a new strip and gets a new name; only
@@ -3092,8 +3106,8 @@ class ScannerGui:
         self.session.submit(job)
         if self.session.outstanding() and not self.session.dead:
             self.b_stop.configure(state="normal", text=self._stop_text())
-        if isinstance(job, Roll):
-            self._aim_from = None                # a roll moves the film
+        if isinstance(job, (Roll, Look)):
+            self._aim_from = None                # a roll or a look moves the film
 
     def _stop_text(self) -> str:
         """What Stop says: of the job a stop would act on (B4-T2).
@@ -4530,6 +4544,7 @@ class ScannerGui:
         self._open_sheet(kept["offsets_units"], kept.get("sources"),
                          rotations=kept["rotations"], flips=kept["flips"],
                          ticks=kept["ticks"], options=kept["options"],
+                         common=kept.get("common"),
                          done=self._sheet_done, holds=self._holds_for_sheet())
 
     def _holds_for_sheet(self) -> dict[int, dict]:
@@ -4562,11 +4577,14 @@ class ScannerGui:
         # A strip's place in its roll, for the numbers its cells show.
         numbers = (place_of(self._sheet_roll, strict=False)
                    if self._sheet_roll is not None else None)
+        # Its looks -- the strip taken again at the roll's exposure -- from
+        # this session's and from the library, for this walk and no other.
         self.sheet = _ContactSheet(self, self.survey, offsets=kept,
                                    proposals=notes,
                                    readings=(progress.offsets, progress.notes),
                                    generation=progress.generation,
-                                   numbers=numbers, **cells)
+                                   numbers=numbers,
+                                   looks=self._looks_now(), **cells)
 
     def _sheet_cost(self, options: dict) -> tuple[Callable[..., RollSeconds],
                                                   str | None]:
@@ -4729,7 +4747,19 @@ class ScannerGui:
         if isinstance(options, dict):
             for key in _ContactSheet.OPTIONS:
                 if key in options:
+                    # Never "fixed": a roll's one exposure is the sheet's
+                    # switch, set as the roll is handed over, and the box
+                    # offers `METER_MODES` alone.
+                    if key == "meter" and options[key] not in METER_MODES:
+                        continue
                     out["options"][key] = options[key]
+        # "Meter all frames the same": kept only where it is a block, and
+        # then field by field (`clean_common`). Absent where the file has
+        # none, so a state that never used it is what it always was and a
+        # sheet opened on it is off.
+        common = clean_common(raw.get("common"))
+        if common:
+            out["common"] = common
         return out
 
     def _store_sheet_state(self, state: dict) -> None:
@@ -5971,6 +6001,12 @@ class ScannerGui:
             # options across would override the ones just restored.
             "options": {},
         }
+        # The roll's one exposure, where it was decided: approved.json's
+        # block first -- the manifest is the record, and what the roll was
+        # commissioned at -- else what the sheet was left holding, else the
+        # roll's own settings, which name the decision a `fixed` roll ran
+        # at. Applied below, once what was stored is laid over.
+        common = out.get("common") or {}
         # What was decided on the sheet lives in the settings file until it
         # is commissioned, and what is decided after a commission does too.
         # Read back now, for this walk only (`_stored_sheet`), and laid over
@@ -5993,12 +6029,18 @@ class ScannerGui:
             # detector's proposals were "positioned" and a straight frame
             # "turned".
             held = counts_said(sheet_counts(self.sheet_state))
+            common = common or self.sheet_state.get("common") or {}
             self._say("the sheet comes back as it was left: "
                       + (held or "nothing positioned, turned or flipped")
                       + (f" -- {theirs} from approved.json, {since} decided "
                          "since" if out.get("decided") else "")
                       + (f"; {ticked_again_said(strip, again)}" if again
                          else ""))
+        common = common or common_from_settings(out["settings"])
+        if common:
+            self.sheet_state["common"] = common
+        else:
+            self.sheet_state.pop("common", None)
         state = self.sheet_state
         # Re-proposed, not merely restored. `approved.json` holds positions
         # that were *committed*; a roll walked and then closed without
@@ -6030,10 +6072,12 @@ class ScannerGui:
             self._open_sheet(state["offsets_units"], state["sources"],
                              rotations=state["rotations"], flips=state["flips"],
                              ticks=state["ticks"], options=state["options"],
+                             common=state.get("common"),
                              done=done, holds=holds)
         else:
             self._open_sheet(out["offsets_units"], out.get("sources"),
                              rotations=out["rotations"], flips=out["flips"],
+                             common=state.get("common"),
                              done=done, holds=holds)
         # This roll's turns, as its sheet now holds them -- laid over each
         # frame it decided -- for the passes of its frames that arrive next:
@@ -6152,7 +6196,8 @@ class ScannerGui:
         return moved
 
     def on_scan_chosen(self, numbers: tuple[int, ...], approved=(),
-                       options=None, readings=None, detected=None) -> bool:
+                       options=None, readings=None, detected=None,
+                       exposure=None) -> bool:
         """Go to the first frame ticked, then scan only what was ticked.
 
         The frame numbers are places on the strip, so the roll goes to the
@@ -6182,6 +6227,13 @@ class ScannerGui:
         The window's controls are left alone, because they go on describing
         the next single scan. Absent -- a caller that has no sheet -- every
         value falls back to the window, which is what used to happen always.
+
+        `exposure` is the sheet's one exposure for the whole roll
+        (`_ContactSheet.commission`), None where "meter all frames the same"
+        is off. On, the roll is handed over ``fixed`` -- metered by nobody,
+        every frame at those scales -- and `approved.json` records the
+        decision (`_write_approved`); the meter the sheet's own box shows is
+        never what is sent, and never stored.
 
         `readings` is the sheet's note per frame (`_ContactSheet.proposals`):
         for a position the detector decided, what it read. It goes into
@@ -6260,6 +6312,8 @@ class ScannerGui:
         fast_ir = bool(chose("fast_ir", self.v_fast_ir))
         film = str(chose("film", self.v_film))
         meter = str(chose("meter", self.v_meter))
+        if exposure is not None:
+            meter = METER_FIXED
         # No aim where every frame is held: a frame with a position is never
         # aimed (`scan_roll`), so the sheet's tick acted on nothing and is
         # gone (GUI2-10), and the roll records "aim each frame" as not
@@ -6361,6 +6415,7 @@ class ScannerGui:
                "not taken again." if filing else "")
             + held
             + self._approved_note(approved, readings)
+            + exposure_note(exposure)
             + self._options_note(options) + self._edges_pending()
             + "\n\nStart?",
             # Over the sheet, which is still open while he decides.
@@ -6368,6 +6423,10 @@ class ScannerGui:
             else self.root,
         ):
             return False
+        if exposure is not None:
+            # Kept with the rest of the window's account of the run, so a log
+            # read afterwards says what the roll was.
+            self._say(contact.BETA_ROLL)
         # A sheet opened from outside this session's rolls is scanned into a
         # folder here, and its walk goes with it, as a walk added to it does.
         # Without it the roll here held the frames and approved.json and no
@@ -6393,7 +6452,10 @@ class ScannerGui:
         self._show_roll_name(
             shown, ours=shown != self.fields["roll"].get().strip(),
             folder=library.lock_folder(folder))
-        self._write_approved(approved, folder, readings, detected)
+        self._write_approved(
+            approved, folder, readings, detected,
+            **({"exposure": exposure, "film": film, "infrared": infrared}
+               if exposure is not None else {}))
         # Counted like a roll from the Roll button, so the header says which
         # of the chosen frames it is on and the line under the picture times
         # it. A sheet's roll used to run with neither.
@@ -6424,6 +6486,11 @@ class ScannerGui:
             prescan_resolution=predpi, infrared=infrared,
             fast_infrared=fast_ir,
             film=film, meter=meter, dry_run=False,
+            # The sheet's one exposure, where it decided one; a roll metered
+            # ``fixed`` with none is refused in words before the film moves.
+            **({"exposure_scale": exposure["scales"],
+                "exposure": exposure["decision"]}
+               if exposure is not None else {}),
             correct=correct, only=tuple(numbers),
             # Not the 'reverse the direction' tick: that is for hand moves,
             # and holding is closed in the picture -- see `_hold_to_approved`.
@@ -6456,6 +6523,254 @@ class ScannerGui:
             "Rolls ... to see the walk it holds now.",
             parent=self.sheet.top if self.sheet is not None
             and self.sheet.alive() else self.root)
+        return True
+
+    # -- the look: the strip taken again at the sheet's exposure -----------
+
+    def _look_store(self) -> dict[int, SheetLook]:
+        """The looks held for the walk the sheet's folder holds now: none
+        where it is another walk than the looks were taken on, or none at
+        all (a folder with no walk, one from before walk ids). Never another
+        walk's -- a walk made again over a strip has other pictures at the
+        same places."""
+        folder, walk = self._sheet_roll, self._sheet_walk()
+        of = ((walk, _folder_key(folder))
+              if folder is not None and isinstance(walk, str) else None)
+        if of != self._looks_of:
+            self._looks, self._looks_of = {}, of
+        return self._looks
+
+    def _load_look(self, number: int, entry: Path) -> SheetLook | None:
+        """A look read back from its library entry: corrected by today's
+        code like every view of an entry (`library.corrected`), and at what
+        its record says it was taken at."""
+        try:
+            image, record = library.corrected(entry)
+        except (OSError, ValueError, KeyError) as exc:
+            self._say(f"look of frame {number} ({Path(entry).name}) could not "
+                      f"be read: {exc}")
+            return None
+        said = (record.get("extra") or {}).get("look")
+        # Where the pass stood against the sensor's rail, read from its raw as
+        # filed: which the sheet judges clipping by. A look whose raw cannot be
+        # had is judged on its corrected picture, and says so.
+        rail, scale = self._rail_of_entry(number, entry)
+        # The dimming this very picture was made with, where `corrected` has
+        # just said it, rather than the one recorded the day it was taken.
+        scale = (record.get("shading_report") or {}).get("headroom_scale",
+                                                         scale)
+        look = sheet_look(image, said, number=number, entry=Path(entry),
+                          rail=rail, headroom_scale=scale)
+        if look is None:
+            self._say(f"look of frame {number} ({Path(entry).name}) does not "
+                      "say what it was taken at; not used")
+        return look
+
+    def _rail_of_entry(self, number: int, entry) -> tuple[np.ndarray | None,
+                                                          float]:
+        """What `library.rail_of` makes of a filed pass -- its rail fractions
+        and the dimming of its correction -- or ``(None, 1.0)`` where it
+        holds no raw to make them from, or cannot be read: said, and the
+        frame is then judged on its corrected picture."""
+        try:
+            found = library.rail_of(entry)
+        except (OSError, ValueError, KeyError) as exc:
+            self._say(f"frame {number}: {Path(entry).name}'s raw could not be "
+                      f"read for the rail ({exc}); clipping is judged on its "
+                      "corrected picture")
+            return None, 1.0
+        return found if found is not None else (None, 1.0)
+
+    def _looks_now(self) -> dict[int, SheetLook]:
+        """The looks of the walk the sheet shows: those this session took
+        and, from the library, the newest of each place filed for it
+        (`look_prescans`) -- which is how a sheet reopened in another
+        session finds them. One in memory that is the newest is not read
+        again."""
+        store = self._look_store()
+        if self._looks_of is None:
+            return {}
+        try:
+            filed = look_prescans(self.session.root, self._sheet_roll,
+                                  self._looks_of[0])
+        except OSError:
+            filed = {}
+        for number, entry in sorted(filed.items()):
+            held = store.get(number)
+            if (held is not None and held.entry is None) or (
+                    held is not None and held.entry is not None
+                    and Path(held.entry).name >= Path(entry).name):
+                continue
+            loaded = self._load_look(number, entry)
+            if loaded is not None:
+                store[number] = loaded
+        return dict(store)
+
+    def take_look(self, result) -> None:
+        """A look prescan came back (a result of kind ``"look"``): to the
+        open sheet and to the window's store -- and nowhere else. Never the
+        survey, the filmstrip or the edge reader: it is a picture of a place
+        at another exposure, not a walk's and not a frame."""
+        said = (result.meta or {}).get("look")
+        store = self._look_store()
+        walk = self._looks_of[0] if self._looks_of is not None else None
+        if (walk is None or not isinstance(said, dict)
+                or said.get("walk_id") != walk):
+            self._say(f"a look of frame {result.number} arrived for a walk "
+                      "this sheet does not show; not used")
+            return
+        rail, scale = rail_read(result)
+        look = sheet_look(result.image, said, number=int(result.number),
+                          seq=int(result.seq), rail=rail,
+                          headroom_scale=scale)
+        if look is None:
+            self._say(f"the look of frame {result.number} does not say what "
+                      "it was taken at; not used")
+            return
+        store[look.number] = look
+        sheet = self.sheet
+        if sheet is not None and sheet.alive():
+            sheet.take_look(look)
+
+    def _look_filed(self, seq: int, entry) -> None:
+        """A look's entry is in the library: keep it, so the picture in
+        memory and the one reopened later are known to be the same."""
+        for look in self._looks.values():
+            if look.seq == seq:
+                look.entry = Path(entry)
+
+    def _look_ended(self) -> None:
+        """A look is over, finished or failed: nothing of a roll's or a
+        walk's to settle -- no manifest was written, no frame scanned -- so
+        only the sheet's line about what it holds is said again."""
+        self._look_running = False
+        sheet = self.sheet
+        if sheet is not None and sheet.alive():
+            sheet._show_looks()
+
+    def on_look_chosen(self, numbers: tuple[int, ...], exposure,
+                       options=None) -> bool:
+        """Walk the strip again, taking each ticked frame's prescan at the
+        sheet's exposure (`_ContactSheet.look_commission`), to judge them on
+        what the scan will hold.
+
+        A walk's cost and none of a roll's: whole-frame moves only, no
+        position applied or measured, nothing written in the strip's folder.
+        Each prescan is filed in the library like any pass. Asked once, as
+        every job that moves the film is; True once the look is handed over.
+        """
+        title = "Prescan again at this exposure"
+        sheet = self.sheet
+        over = sheet.top if sheet is not None and sheet.alive() else None
+        if exposure is None:
+            messagebox.showinfo(
+                title, "\"Meter all frames the same\" is off: there is no "
+                "exposure to look at.", parent=over or self.root)
+            return False
+        if exposure["scales"] is None:
+            messagebox.showinfo(
+                title, f"{exposure['said'].capitalize()}.\n\nNothing was "
+                "moved.", parent=over or self.root)
+            return False
+        if self._working():
+            messagebox.showinfo(
+                title, "The scanner is busy. Wait for it to finish, or stop "
+                "it, then press this again.", parent=over or self.root)
+            return False
+        if self._no_scanner(title, over):
+            return False
+        if self._calibration_missing(over):
+            return False
+        folder = self._sheet_roll
+        walk = self._sheet_walk()
+        if folder is None or not isinstance(walk, str):
+            messagebox.showinfo(
+                title, "This sheet's strip has no walk on disk that a look "
+                "can be filed under (a walk from before walks had an id, or "
+                "none). Walk the strip again. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        # A strip shown from outside this window's rolls is refused
+        # everything that writes: a look is filed under its folder's walk.
+        try:
+            here = self._roll_folder(keep=False)
+        except (OSError, ValueError):
+            here = None
+        if here is None or _folder_key(here) != _folder_key(folder):
+            messagebox.showinfo(
+                title, f"{Path(str(folder)).name} is not under this window's "
+                f"rolls folder ({self.session.rolls}), so nothing that writes "
+                "is offered on it, and a look is that. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        if self._walk_replaced():
+            return False
+        walked = {int(r.number) for r in self.survey if not is_blank(r)}
+        wanted = sorted({int(n) for n in numbers})
+        blank = [n for n in wanted if n not in walked]
+        wanted = [n for n in wanted if n in walked]
+        if not wanted:
+            messagebox.showinfo(
+                title, "No ticked frame holds a picture to look at again: "
+                "tick the frames to take." + (
+                    f" ({places_said(place_of(folder, strict=False), blank)} "
+                    "had none.)" if blank else ""), parent=over or self.root)
+            return False
+        strip = place_of(folder, strict=False)
+        stub = [n for n in wanted if strip is not None
+                and strip.past_its_end(n)]
+        if stub:
+            messagebox.showinfo(
+                title, f"{places_said(strip, stub)} {is_are(len(stub))} past "
+                f"where strip {strip.strip} ends. Untick "
+                f"{'it' if len(stub) == 1 else 'them'}. Nothing was moved.",
+                parent=over or self.root)
+            return False
+        film = str(exposure.get("film")
+                   or (options or {}).get("film") or self.v_film.get())
+        infrared = bool(exposure.get("infrared"))
+        # The window's own refusal for a film that cannot take what the roll
+        # is for -- the session refuses it again, before the film moves.
+        if infrared_refused(film, infrared):
+            messagebox.showinfo(title, infrared_refused(film, infrared)
+                                + "\n\nNothing was moved.",
+                                parent=over or self.root)
+            return False
+        start_at, span = chosen_span(wanted)
+        dpi = PRESCAN_LADDER[0]
+        move, move_s = seek_note(self._transport, start_at, strip)
+        cost = roll_cost(predpi=dpi, dpi=dpi, infrared=False, fast_ir=False,
+                         film=None, meter="none", dry=True)
+        if not messagebox.askokcancel(
+            title,
+            f"Take {counted(len(wanted), 'frame')} again at the sheet's "
+            f"exposure: {places_said(strip, wanted, scan=True)}.\n\n"
+            f"{move}\n\n"
+            f"Each is {exposure['said']}, 16-bit, at {dpi} dpi. That is "
+            f"what the roll's scan ({exposure['scan_said']}) will hold, "
+            "measured instead of predicted from the walk's 8-bit prescans.\n\n"
+            f"Roughly {_duration(cost(len(wanted), span).typical + move_s)}: "
+            "a walk's cost, film moved by whole frames only. Positions stay "
+            "the first walk's -- nothing is aimed or held, and the sheet's "
+            "positions are not applied. Each prescan is filed in the library; "
+            "nothing is written in the strip's folder. The film must be in "
+            "the transport, on this strip."
+            + (f"\n\nNot taken (no picture walked there): "
+               f"{places_said(strip, blank)}." if blank else "")
+            + f"\n\n{contact.BETA_LOOK}"
+            + "\n\nStart?",
+            parent=over or self.root):
+            return False
+        # Kept with the rest of the window's account of the run, so a log
+        # read afterwards says what the run was.
+        self._say(contact.BETA_LOOK)
+        self._hand_over(Look(
+            out=str(folder), numbers=tuple(wanted),
+            exposure_scale=tuple(exposure["scales"]),
+            exposure=dict(exposure["decision"]), film=film,
+            infrared=infrared, prescan_resolution=dpi, walk_id=walk,
+            notes=self._notes(), tags=self._tags()))
+        self._look_running = True
         return True
 
     def _scanned_in(self, folder) -> set[int]:
@@ -6554,7 +6869,8 @@ class ScannerGui:
         return note
 
     def _write_approved(self, approved, folder, readings=None,
-                        detected=None) -> None:
+                        detected=None, exposure=None, film=None,
+                        infrared=None) -> None:
         """Record the positions beside the roll before anything is scanned.
 
         Written from here rather than by the scan thread because it is the
@@ -6577,6 +6893,14 @@ class ScannerGui:
         (``detector_reading``, from ``detected``), where there was one: the
         frames he overruled are where a reading is most worth having, and
         they kept none.
+
+        ``exposure`` is the sheet's one exposure (`_ContactSheet.commission`)
+        where the roll is scanned ``fixed``: written as the file's top-level
+        ``exposure`` block (`session.APPROVED_EXPOSURE_KEYS`), which a
+        reopened sheet starts from and `tools/scan_roll.py --approved`
+        replays. A commission that is not fixed takes an earlier block out --
+        it described frames scanned some other way -- and any other rewrite,
+        a merge with earlier frames, writes the block it is given.
         """
         if not approved:
             return
@@ -6672,6 +6996,8 @@ class ScannerGui:
                 # frame kept from an older file keeps its `offset_mm`, and
                 # `read_approved` reads each record in its own unit.
                 "offset_units": OFFSET_UNITS_SAID,
+                **({"exposure": exposure_block(exposure, film, infrared)}
+                   if exposure is not None and exposure.get("scales") else {}),
                 "frames": sorted(kept + [
                     dict({"number": a.number,
                           "offset_units": round(a.offset_units, 3),
@@ -7308,6 +7634,7 @@ class ScannerGui:
                 self._job_running = event.done
                 self._last_job = event.done
                 self._running_job = event.job
+                self._look_running = isinstance(event.job, Look)
                 if isinstance(event.job, Roll):
                     self._roll_jobs[event.done] = RollRun.of(event.job)
                 self._job = event.text
@@ -7335,6 +7662,11 @@ class ScannerGui:
             self._set_busy(event.busy)
         elif event.kind == "progress":
             self._progress(event.done, event.total)
+        elif event.kind == "result" and event.result.kind == "look":
+            # A look prescan is the sheet's and nobody else's: not a result
+            # the filmstrip shows, not the survey's walk, not the edge
+            # reader's, and not a frame or a prescan of any roll's tally.
+            self.take_look(event.result)
         elif event.kind == "result":
             self._add_result(event.result)
             self._job_results.append(event.result)
@@ -7398,6 +7730,7 @@ class ScannerGui:
             for r in self.results:
                 if r.seq == event.done:
                     r.entry = Path(event.text)
+            self._look_filed(event.done, event.text)
         elif event.kind == "filing":
             self._filing(event.filing)
             self._mark_filed(event.filing)
@@ -7416,7 +7749,9 @@ class ScannerGui:
             self._roll_wall_start = None
             self._roll_seeking = False
             self.v_roll_eta.set("")
-            if self._surveying:
+            if self._look_running:
+                self._look_ended()
+            elif self._surveying:
                 self._walk_ended()
                 if self.survey:
                     self.on_contact_sheet()
@@ -7456,7 +7791,11 @@ class ScannerGui:
             self.v_roll_eta.set("")
             self._set_busy(False)
             self._light("broken")
-            if self._surveying:
+            if self._look_running:
+                # A look that failed leaves what it took, in the library and
+                # on the sheet; there is no walk or roll to settle.
+                self._look_ended()
+            elif self._surveying:
                 # What was walked before the failure is still a walk, and the
                 # sheet still opens on it -- and can be walked on from.
                 self._walk_ended()
@@ -7507,7 +7846,10 @@ class ScannerGui:
         that job's.
         """
         others = self.session.outstanding()
-        if isinstance(job, Calibrate):
+        if isinstance(job, Look):
+            if not any(isinstance(j, Look) for j in others):
+                self._look_running = False
+        elif isinstance(job, Calibrate):
             if (self._calibration_pending
                     and not any(isinstance(j, Calibrate) for j in others)):
                 self._calibration_pending = False
@@ -10156,10 +10498,21 @@ def read_survey(folder, say=None, library_root=None) -> dict:
                 "left as it is")
         offsets, rotations, flips, entries, sources = {}, {}, {}, {}, {}
         when_decided: dict[int, str | None] = {}
+        decided_at = None
     else:
         offsets, rotations, flips, entries, sources = read_approved(
             folder, legacy=decided, say=say)
         when_decided = approved_times(folder, legacy=decided)
+        # The exposure it commissioned the roll at, where it did. A block
+        # that cannot be used is said and left unused, and costs the rest of
+        # the file nothing: the sheet opens as it was, switch off.
+        try:
+            decided_at = read_approved_exposure(folder, say=say)
+        except ValueError as exc:
+            decided_at = None
+            if say is not None:
+                say(f"approved.json in {folder.name}: {exc}; its exposure "
+                    "is not put back on the sheet")
 
     results = []
     # A strip of a roll of strips: its place in the roll, for the numbers
@@ -10194,16 +10547,20 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             f"{'was' if len(stale) == 1 else 'were'} walked again after "
             f"{'its' if len(stale) == 1 else 'their'} position was set: the "
             "position is dropped, the turn is kept")
+    # The entry each walked frame's own prescan was filed as: what its raw
+    # and reference are read from for the rail, apart from the references
+    # approved.json names, which are for the hold.
+    own_entries: dict[int, Path] = {}
     if library_root is not None:
         approved_ones = {}
         for number, named in entries.items():
             found = Path(library_root) / PureWindowsPath(str(named)).name
             if (found / "scan.json").is_file():
                 approved_ones[number] = found
-        entries = {**walked_prescan_entries(
+        own_entries = walked_prescan_entries(
             folder, [(n, r) for n, _p, r in walked], library_root,
-            walk=manifest, roll=progress),
-            **approved_ones}
+            walk=manifest, roll=progress)
+        entries = {**own_entries, **approved_ones}
     stood_in: dict[int, str] = {}
     for number, path, record in walked:
         # Each file on its own: one that cannot be read, or is no longer
@@ -10219,6 +10576,7 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             continue
         if number in stood_in and library_root is not None:
             entries[number] = Path(library_root) / stood_in[number]
+            own_entries[number] = entries[number]
         # Each file as it was written. A walk that added to another may have
         # been made after "rotate all", or turned in the window while it ran,
         # so its frames need not share the manifest's pair; a record from
@@ -10230,6 +10588,22 @@ def read_survey(folder, say=None, library_root=None) -> dict:
         rolled = (shown_number(strip, number,
                                given if isinstance(given, int) else 0)
                   if strip is not None else None)
+        # Where the pass stood against the sensor's rail, read from its entry's
+        # raw: what the sheet judges clipping by. A frame with none -- no
+        # entry, none whose raw holds, one that cannot be read -- is judged
+        # on its corrected picture, and its caption says so.
+        rail, scale = None, 1.0
+        if number in own_entries:
+            try:
+                found = library.rail_of(own_entries[number])
+            except (OSError, ValueError, KeyError) as exc:
+                found = None
+                if say is not None:
+                    say(f"frame {number}: {own_entries[number].name}'s raw "
+                        f"could not be read for the rail ({exc}); clipping "
+                        "is judged on its corrected picture")
+            if found is not None and found[0].shape[:2] == image.shape[:2]:
+                rail, scale = found
         result = Result(
             seq=next(_REOPENED_SEQ),         # see `_REOPENED_SEQ`
             kind="prescan",
@@ -10243,6 +10617,8 @@ def read_survey(folder, say=None, library_root=None) -> dict:
             position=record.get("transport_position"),
             number=number,
             roll_number=rolled or 0,
+            rail=rail,
+            headroom_scale=scale,
         )
         result.hidden = False
         result.supersedes = None
@@ -10296,6 +10672,9 @@ def read_survey(folder, say=None, library_root=None) -> dict:
         # Its place in its roll of strips, for showing its numbers; None
         # for a roll from before strips.
         "strip": strip,
+        # The sheet's common exposure as approved.json decided it
+        # (`common_from_decision`), or {} where it decided none.
+        "common": common_from_decision(decided_at),
     }
 
 
@@ -10433,6 +10812,8 @@ def merge_sheet(approved: dict, stored: dict | None, done=()
             from_approved += 1
         else:
             since += 1
+    if mine.get("common"):
+        state["common"] = mine["common"]
     done = {int(n) for n in done}
     filed = approved.get("filed") or {}
     state["ticks"] = {
@@ -10651,6 +11032,12 @@ def restorable(settings: dict) -> dict:
             out[control] = kind(value)
         except (TypeError, ValueError):
             continue
+        # The window's meter box offers `METER_MODES` and the roll's "fixed"
+        # is the contact sheet's switch: a fixed roll reopened must not put
+        # a word in a read-only box that has no such choice (the sheet takes
+        # its exposure from the roll instead, `open_roll`).
+        if control == "meter" and out[control] not in METER_MODES:
+            del out[control]
     # The last-frame box from the count a roll recorded, since the panel asks
     # for a range and a `Roll` carries a start and a count. Recorded as null
     # is a roll that ran to the end of the strip, which an empty box says;
@@ -12336,6 +12723,10 @@ def settings_to_set(was: dict, now: dict) -> list[str]:
         elif key not in now or value == now[key]:
             continue
         said = ("on" if value else "off") if isinstance(value, bool) else value
+        if key == "meter" and value == METER_FIXED:
+            # A switch, not a choice in the meter box.
+            out.append("\"meter all frames the same\" on")
+            continue
         out.append(f"{label} {said}")
     return out
 
@@ -13933,7 +14324,8 @@ def stop_label(job) -> str:
     passed because its roll was called "tour-roll". The words remain the
     fallback for a caller that has only them.
     """
-    if isinstance(job, Roll):
+    if isinstance(job, (Roll, Look)):
+        # A look stops after the frame in flight as a walk does.
         roll = True
     elif job is None or isinstance(job, str):
         text = job or ""
@@ -15162,6 +15554,332 @@ class _RollBrowser:
             return False
 
 
+# -- the sheet's common exposure ("meter all frames the same") -----------------
+
+#: How far the sliders go, in stops in the print's direction
+#: (`contact`'s sign convention): the overall one three either way, each
+#: channel's a stop and a half. Steps of a twelfth of a stop, a click of
+#: the sliders' own.
+COMMON_OVERALL_STOPS = 3.0
+COMMON_CHANNEL_STOPS = 1.5
+COMMON_STEP = 1.0 / 12.0
+#: How long a slider's redraw waits for the next move, in milliseconds: a drag
+#: sends many, and every cell is drawn again for each one that is let through.
+COMMON_REDRAW_MS = 30
+#: The ink a marked frame's reasons are written in, the sheet's own red.
+MARK_INK = "#c0392b"
+#: The ink the common exposure's "beta" is written in: amber, so it reads as
+#: a caution and not as a mark on a frame (`contact.BETA_NOTE`).
+BETA_INK = "#b9770e"
+
+
+def snap_stops(value, limit: float) -> float:
+    """``value`` stops, held to ``limit`` either way and to the sliders'
+    twelfth-of-a-stop steps; 0.0 for anything that is not a finite number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number):
+        return 0.0
+    number = max(-limit, min(limit, number))
+    return round(number / COMMON_STEP) * COMMON_STEP + 0.0
+
+
+def clean_common(raw) -> dict:
+    """A stored common-exposure block made safe: ``{"on", "rule",
+    "overall", "channels"}``, or ``{}`` where ``raw`` is not a block at all.
+
+    Anything wrong in one field costs that field alone, as the rest of the
+    sheet's stored state is read (`ScannerGui._clean_sheet_state`): a rule
+    that is not one of `contact.RULES` is the median, a slider that is not a
+    finite number is at zero, one past its range is at its end, and a
+    channel list that is not three numbers is three zeros. Not snapped to a
+    step: that is the sheet's to do as it takes them.
+    """
+    if not isinstance(raw, dict):
+        return {}
+
+    def clamped(value, limit: float) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(number):
+            return 0.0
+        return max(-limit, min(limit, number))
+
+    channels = raw.get("channels")
+    if (isinstance(channels, (list, tuple)) and len(channels) == 3
+            and not any(isinstance(v, (str, bool)) for v in channels)):
+        channels = [clamped(v, COMMON_CHANNEL_STOPS) for v in channels]
+    else:
+        channels = [0.0, 0.0, 0.0]
+    overall = raw.get("overall")
+    return {
+        "on": raw.get("on") is True or raw.get("on") == 1,
+        "rule": (raw["rule"] if raw.get("rule") in contact.RULES
+                 else contact.RULES[0]),
+        "overall": (0.0 if isinstance(overall, (str, bool))
+                    else clamped(overall, COMMON_OVERALL_STOPS)),
+        "channels": channels,
+    }
+
+
+def common_from_decision(decision) -> dict:
+    """The sheet's common block from a decision a roll recorded -- the
+    ``exposure`` block of an `approved.json` (`session.
+    read_approved_exposure`), or a roll's ``settings["exposure"]``, which
+    both name ``rule``, ``overall`` and ``channels`` -- switched on. ``{}``
+    where it names no rule: a block `tools/scan_roll.py --exposure-scale`
+    wrote has scales and no sheet decision behind them, and is not one the
+    sheet could put back."""
+    if not isinstance(decision, dict) or decision.get("rule") not in contact.RULES:
+        return {}
+    return clean_common({**decision, "on": True})
+
+
+def common_from_settings(settings) -> dict:
+    """What a roll's own settings say of its common exposure: the block of a
+    roll scanned ``fixed``, as `session`'s run settings record it
+    (``exposure``), and nothing for any other roll."""
+    if not isinstance(settings, dict) or settings.get("meter") != METER_FIXED:
+        return {}
+    return common_from_decision(settings.get("exposure"))
+
+
+def limits_said(exposure: contact.Exposure) -> list[str]:
+    """What held each channel of an exposure, in words -- read from the
+    `contact.Exposure`'s own ``limited`` flags, never worked out again."""
+    out = []
+    for name, flag in zip(("red", "green", "blue"), exposure.limited):
+        if flag == "timer":
+            out.append(f"{name} at the timer's top")
+        elif flag == "cap":
+            out.append(f"{name} at black and white's cap")
+        elif flag == "floor":
+            out.append(f"{name} held at blue's floor")
+    if exposure.held < 1.0 - 1e-9:
+        out.append(f"the whole exposure held back x{exposure.held:.2f} "
+                   "by a ceiling")
+    return out
+
+
+def exposure_said(exposure: contact.Exposure) -> str:
+    """The one line saying what a roll would be sent: the counts, blue's
+    lowered gain where it applies, and what limited it."""
+    said = ("every frame at R x{:.2f} G x{:.2f} B x{:.2f} (counts R {} G {} "
+            "B {})".format(*exposure.scales, *exposure.counts))
+    if exposure.blue_gain is not None:
+        said += f", blue's gain lowered to {exposure.blue_gain}"
+        if exposure.blue_gain_short is not None:
+            said += (f" and still x{exposure.blue_gain_short:.2f} over its "
+                     "target")
+    limits = limits_said(exposure)
+    return said + ("; " + ", ".join(limits) if limits else "")
+
+
+def marks_said(verdicts) -> str:
+    """How many frames the exposure spoils, as the sheet's footer says it:
+    ``3 over, 1 thin``, or ``none over or thin``. ``verdicts`` are
+    `contact.Verdict`s, one per frame judged; a frame that is over is not
+    counted again as thin."""
+    over = sum(1 for v in verdicts if v.over)
+    thin = sum(1 for v in verdicts if v.under and not v.over)
+    parts = ([f"{over} over"] if over else []) + ([f"{thin} thin"] if thin else [])
+    return ", ".join(parts) if parts else "none over or thin"
+
+
+def marked_caption(said: str, colour: str, reasons) -> tuple[str, str]:
+    """A cell's caption with the reasons its frame is marked beneath it.
+    A scanned frame keeps its own colour; any other takes the mark's."""
+    if not reasons:
+        return said, colour
+    text = (said + "\n" if said else "") + "; ".join(reasons)
+    return text, colour if colour == "DONE" else "MARKED"
+
+
+def exposure_block(exposure: dict, film, infrared) -> dict:
+    """The ``exposure`` block of an `approved.json` for a roll scanned
+    ``fixed`` (`session.APPROVED_EXPOSURE_KEYS`), from the sheet's decision
+    (`_ContactSheet.commission`): what is sent, how the sliders got there, and
+    what it was decided for -- its blue gain and ceilings are for that film
+    and that infrared, and a replay refuses another
+    (`tools/scan_roll.py settle_exposure`)."""
+    decision = exposure["decision"]
+    return {
+        "meter": METER_FIXED,
+        "scales": [float(v) for v in exposure["scales"]],
+        "blue_gain": decision["blue_gain"],
+        "blue_gain_short": decision["blue_gain_short"],
+        "rule": decision["rule"],
+        "overall": decision["overall"],
+        "channels": list(decision["channels"]),
+        "film": film,
+        "infrared": bool(infrared),
+    }
+
+
+def exposure_note(exposure) -> str:
+    """What the dialog says of a roll scanned at the sheet's exposure: every
+    frame at it, with the counts and what limited them, that nothing is
+    metered, and that it is beta (`contact.BETA_ROLL`). Nothing where the
+    switch is off."""
+    if exposure is None:
+        return ""
+    return (f"\n\nExposure: {exposure['said']}, not metered."
+            f"\n\n{contact.BETA_ROLL}")
+
+
+def print_hint(film: str) -> str:
+    """Which way the scan moves for this film, said under the sliders: they
+    read like a print editor, and `contact` turns that into the scan."""
+    try:
+        sign = contact.print_sign(film)
+    except ValueError:
+        return ""
+    return (f"{film}: a brighter print takes less exposure, a redder one less "
+            "red" if sign < 0 else
+            f"{film}: a brighter print takes more exposure, a redder one more "
+            "red")
+
+
+class SheetLook:
+    """One place's look prescan as the sheet holds it: the picture, and what
+    it was taken at.
+
+    ``taken`` is the factor from a pixel at the device's base exposure to a
+    pixel of this picture, blue's lowered gain included -- what
+    `contact.frame_stats` and `contact.to_base` divide by, so a look reads as
+    fractions of the base exposure like the walk's own prescan. ``scales`` are
+    what was sent. ``seq`` ties it to the result it came as (the "filed" event
+    gives ``entry``), ``entry`` is its library entry once there is one.
+
+    ``rail`` and ``headroom_scale`` are where the pass stood against the
+    sensor's rail and by how much its correction dimmed the picture
+    (`contact.rail_fractions`; `session.pass_rail`, `library.rail_of`): what
+    the sheet judges clipping by. None, and 1.0, where the look has no raw
+    behind it -- it is then judged on the corrected picture.
+
+    A plain class: this module is loaded by path in the tests, where a
+    dataclass cannot find its module to read its annotations in.
+    """
+
+    def __init__(self, number: int, image: np.ndarray,
+                 taken: tuple[float, float, float], scales: tuple[float, ...],
+                 seq: int = 0, entry: Path | None = None,
+                 rail: np.ndarray | None = None,
+                 headroom_scale: float = 1.0) -> None:
+        self.number = number
+        self.image = image
+        self.taken = taken
+        self.scales = scales
+        self.seq = seq
+        self.entry = entry
+        self.rail = rail
+        self.headroom_scale = headroom_scale
+
+
+def rail_read(held) -> tuple[np.ndarray | None, float]:
+    """The rail fractions a picture's holder carries and the dimming of its
+    correction -- ``(rail, headroom_scale)`` -- from a result or a look, which
+    both keep them beside ``image``; ``(None, 1.0)`` where there are none, or
+    where they are not this picture's (another shape: never matched to a
+    picture they are not of)."""
+    image = getattr(held, "image", None)
+    rail = getattr(held, "rail", None)
+    if (image is None or rail is None or np.ndim(rail) != 3
+            or np.shape(rail)[:2] != np.shape(image)[:2]):
+        return None, 1.0
+    scale = getattr(held, "headroom_scale", 1.0)
+    return rail, float(scale if isinstance(scale, (int, float))
+                       and 0.0 < scale <= 1.0 else 1.0)
+
+
+def sheet_look(image, said, *, number: int, seq: int = 0,
+               entry: Path | None = None, rail: np.ndarray | None = None,
+               headroom_scale: float = 1.0) -> SheetLook | None:
+    """A look from its picture and the record it carries (``extra.look``: the
+    walk, ``taken_scales``, ``exposure_scale``), or None where the record
+    does not say what the picture was taken at -- which no frame is judged
+    on, since a picture whose exposure is unknown is no measurement. ``rail``
+    and ``headroom_scale`` are `SheetLook`'s."""
+    if image is None or not isinstance(said, dict):
+        return None
+    try:
+        taken = tuple(float(v) for v in said["taken_scales"])[:3]
+        scales = tuple(float(v) for v in said["exposure_scale"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(taken) != 3 or min(taken) <= 0:
+        return None
+    return SheetLook(int(number), image, taken, scales, int(seq), entry,
+                     rail, headroom_scale)
+
+
+def look_exposure_said(look: contact.LookExposure) -> str:
+    """What the look prescan is sent, said for the confirmation: the counts,
+    blue's lowered gain, and where it cannot reach what the scan will hold."""
+    said = ("an RGB prescan at R x{:.2f} G x{:.2f} B x{:.2f} (counts R {} G {} "
+            "B {})".format(*look.scales, *look.counts))
+    if look.blue_gain is not None:
+        said += f", blue's gain lowered to {look.blue_gain}"
+    short = [n for n, c in zip(("red", "green", "blue"), look.capped) if c]
+    if short:
+        said += ("; the timer cannot give " + _and_joined(short)
+                 + " what the scan will have, so the look is dimmer there")
+    return said
+
+
+def look_decision(exposure: contact.Exposure, look: contact.LookExposure,
+                  common: contact.Common) -> dict:
+    """The decision a `Look` carries (`DirectScanner.fixed_exposure_record`):
+    the look's own blue gain and limits -- an RGB pass, so not the roll's --
+    and how the sliders got to the exposure it stands for."""
+    limited = ["timer" if look.capped[c] else "" for c in range(3)]
+    if look.blue_gain is not None and not limited[2]:
+        limited[2] = "floor"
+    return {
+        "rule": common.rule,
+        "overall": float(common.overall),
+        "channels": [float(v) for v in common.channels],
+        "blue_gain": look.blue_gain,
+        "limited": limited,
+    }
+
+
+def looks_said(looks: dict, walked, exposure: contact.Exposure | None) -> str:
+    """The sheet's line about its looks: how many frames' verdicts are read
+    from one, and how far the exposure has moved since they were taken.
+
+    ``walked`` are the numbers of the frames judged. A look taken at an
+    exposure the sliders have since left is still a measurement -- the
+    sensor is linear -- and is said as that, with how far off it was taken
+    (stops, the largest channel), since a frame that clipped in it is
+    clipped in whatever is brighter."""
+    walked = list(walked)
+    if not looks:
+        return ("verdicts are predicted from the walk's 8-bit prescans; "
+                "\"Prescan again at this exposure\" measures them.")
+    held = [n for n in walked if n in looks]
+    parts = [f"verdicts for {len(held)} of {len(walked)} frames are read from "
+             "a prescan taken again (16-bit)"]
+    if exposure is not None:
+        worst = 0.0
+        for n in held:
+            for c in range(3):
+                ratio = exposure.response[c] / looks[n].taken[c]
+                worst = max(worst, abs(math.log2(ratio)))
+        parts.append("taken at the exposure now chosen" if worst < 0.05 else
+                     f"the exposure is now up to {worst:.2f} stops from where "
+                     "they were taken")
+    rest = len(walked) - len(held)
+    if rest:
+        parts.append(f"{rest} still from the walk's prescan")
+    return "; ".join(parts) + "."
+
+
+
 class _ContactSheet:
     """The whole surveyed strip at once, with a tick against each picture.
 
@@ -15179,11 +15897,19 @@ class _ContactSheet:
     COLUMNS = 4
 
     #: What the sheet can decide about the scan itself. Exactly the fields a
-    #: `Roll` job carries, and deliberately no more: exposure and shading are
-    #: session-wide rather than per-roll, so a copy of them here would either
-    #: do nothing to the roll or quietly change the main window's next single
-    #: scan, and offering a control that does neither of the things it looks
-    #: like it does is worse than not offering it.
+    #: `Roll` job carries, and deliberately no more: a copy of the window's
+    #: own controls here would either do nothing to the roll or quietly
+    #: change the main window's next single scan, and offering a control that
+    #: does neither of the things it looks like it does is worse than not
+    #: offering it.
+    #:
+    #: A roll's exposure is the exception that proves it, and is *not* in
+    #: this tuple: it is decided on the sheet alone, by "meter all frames the
+    #: same" and its sliders (`common`, `contact.Common`), and carried by
+    #: `Roll.exposure_scale` and `Roll.exposure` under `meter="fixed"`. The
+    #: window's `v_exposure` is the single scan's manual factor, a different
+    #: thing, and `meter` here stays one of `METER_MODES`: the roll's "fixed"
+    #: is set at hand-over (`on_scan_chosen`) and never stored.
     #:
     #: `mono` is absent for the same reason it is absent from `PANEL_CONTROLS`:
     #: it follows the film type rather than being chosen, and a second control
@@ -15221,7 +15947,8 @@ class _ContactSheet:
     def __init__(self, gui, frames, offsets=None, proposals=None,
                  rotations=None, flips=None,
                  done=None, ticks=None, options=None,
-                 readings=None, generation=None, holds=None, numbers=None):
+                 readings=None, generation=None, holds=None, numbers=None,
+                 common=None, looks=None):
         self.gui = gui
         #: The strip's place in its roll of strips (`session.StripPlace`),
         #: for the numbers its frames have across the roll -- what their
@@ -15260,6 +15987,52 @@ class _ContactSheet:
         #: the first time uses for all of them.
         self._initial_options: dict = dict(options or {})
         self.v_options: dict = {}
+        # "Meter all frames the same": one exposure for the whole roll,
+        # decided here (`contact`). `common` is the sliders' state, `on` the
+        # switch; neither is in `v_options`, whose keys are what a `Roll`
+        # carries as it is. Set before the cells, which are drawn through
+        # `_render`, and which read them.
+        shown = clean_common(common)
+        self.common_on: bool = bool(shown.get("on"))
+        self.common = contact.Common(
+            rule=shown.get("rule", contact.RULES[0]),
+            overall=snap_stops(shown.get("overall", 0.0), COMMON_OVERALL_STOPS),
+            channels=tuple(snap_stops(v, COMMON_CHANNEL_STOPS)
+                           for v in shown.get("channels", (0.0, 0.0, 0.0))))
+        #: Each frame's read prescan, by number: ``(id of the image read,
+        #: stats)``. Read once, whatever the sliders do (`_stats_of`).
+        self._stats: dict[int, tuple[int, contact.FrameStats]] = {}
+        #: Each place's look prescan, by number (`SheetLook`): the strip taken
+        #: again at the roll's exposure, 16-bit. A frame with one is judged on
+        #: it and drawn from it; the default exposure and the display cuts
+        #: stay the walk's (`_derive`), so a look never moves what it is a
+        #: measurement against. Held by the window, which hands them on.
+        self.looks: dict[int, SheetLook] = dict(looks or {})
+        #: Each look read once, as `_stats` is: ``(id of the image, stats)``.
+        self._look_stats: dict[int, tuple[int, contact.FrameStats]] = {}
+        #: Each frame's picture at cell size as fractions of the base
+        #: exposure, by number, with what it was made from ``(image id,
+        #: turn, mirror)`` and the frame's rail fractions at the same size
+        #: (`contact.CellRail`, None where it has none): made once, and
+        #: again only when the frame is turned (`_base_of`).
+        self._bases: dict[int, tuple[tuple, np.ndarray,
+                                     contact.CellRail | None]] = {}
+        #: What the default, the frozen cuts and the exposure were last
+        #: derived for -- rule, film, infrared, the frames read -- so a
+        #: slider move re-derives the exposure and the verdicts only.
+        self._derived_for: tuple | None = None
+        self._default: list[float] | None = None
+        self._cuts: np.ndarray | None = None
+        #: What the roll would be sent and what it does to each frame, as
+        #: of the last `_derive`; None, and why, where no exposure can be
+        #: decided (`exposure_error`).
+        self.exposure: contact.Exposure | None = None
+        self.exposure_error: str = ""
+        self.verdicts: dict[int, contact.Verdict] = {}
+        #: The film and infrared the cells were last drawn for, so a change
+        #: of either draws them again (`_changed`).
+        self._drawn_for: tuple | None = None
+        self._redraw_job: str | None = None
         #: Frames this roll has already scanned, from `roll.json`. They open
         #: unticked and say so, because a resumed roll should *finish* rather
         #: than start again -- three hours of transport is exactly what a
@@ -15351,6 +16124,7 @@ class _ContactSheet:
         self.MOUNT_BG = self.top.cget("background")
         self.top.transient(gui.root)
         self.top.geometry(_geometry(980, 720))
+        self._size = (_px(980), _px(720))
         # Its own menu, parented on this window, so closing the sheet takes it
         # with it rather than leaving one attached to the main window.
         self.menu = tk.Menu(self.top, tearoff=0)
@@ -15389,7 +16163,7 @@ class _ContactSheet:
 
         # Canvas-with-a-frame-inside, the same shape as the options column:
         # Tk has no scrollable frame of its own.
-        host = ttk.Frame(outer)
+        host = self._host = ttk.Frame(outer)
         host.pack(fill="both", expand=True)
         self.canvas = tk.Canvas(host, highlightthickness=0, borderwidth=0)
         bar = ttk.Scrollbar(host, orient="vertical", command=self.canvas.yview)
@@ -15409,32 +16183,47 @@ class _ContactSheet:
             self._cell(grid, result, cell // self.COLUMNS,
                        cell % self.COLUMNS, cell)
 
-        self._build_options(outer)
-
-        foot = ttk.Frame(outer)
-        foot.pack(fill="x", pady=(8, 0))
-        ttk.Button(foot, text="All", command=lambda: self._set_all(True)).pack(
-            side="left")
-        ttk.Button(foot, text="None", command=lambda: self._set_all(False)).pack(
-            side="left", padx=4)
+        # The footer is packed from the bottom and ahead of the body, so the
+        # body is what gives way when the window is short: a footer packed
+        # last was clipped off the end instead, with "Scan chosen frames"
+        # beyond the edge (the tour of 2026-12-04, 1276x758 asked in a
+        # 980x720 window). The options are packed the same way above it
+        # (`_build_options`).
+        foot = self.foot = ttk.Frame(outer)
+        foot.pack(side="bottom", fill="x", pady=(8, 0), before=host)
+        # What is chosen and what it costs is a sentence of its own, wrapped:
+        # "6 of 6 chosen · about 20m 33s, up to 5m 42s more if every hold
+        # takes its 3 moves" is ~515 px on one line, which with the buttons
+        # asked for 1215 px in a 980 window and clipped the last of them.
         self.v_count = tk.StringVar()
-        ttk.Label(foot, textvariable=self.v_count, foreground="#777").pack(
-            side="left", padx=10)
-        ttk.Button(foot, text="Reset positions",
+        ttk.Label(foot, textvariable=self.v_count, foreground="#777",
+                  wraplength=940, justify="left").pack(side="top", anchor="w",
+                                                       pady=(0, 4))
+        buttons = ttk.Frame(foot)
+        buttons.pack(side="top", fill="x")
+        ttk.Button(buttons, text="All", command=lambda: self._set_all(True)
+                   ).pack(side="left")
+        ttk.Button(buttons, text="None",
+                   command=lambda: self._set_all(False)).pack(side="left",
+                                                              padx=4)
+        ttk.Button(buttons, text="Reset positions",
                    command=self.reset_all).pack(side="left", padx=(10, 4))
         # The main window's count, repeated here because the sheet usually
         # covers the window that carries it.
         self.v_edges = tk.StringVar(value=edges_label(gui.edge_watch.progress()))
-        ttk.Label(foot, textvariable=self.v_edges, foreground="#777").pack(
+        ttk.Label(buttons, textvariable=self.v_edges, foreground="#777").pack(
             side="left", padx=10)
-        ttk.Button(foot, text="Close", command=self._dismiss).pack(side="right")
+        ttk.Button(buttons, text="Close", command=self._dismiss).pack(
+            side="right")
         # The title bar's X as well: it is the way a window gets closed, and
         # routing only the button through `_dismiss` would keep the decisions
         # for one way out and drop them for the other.
         self.top.protocol("WM_DELETE_WINDOW", self._dismiss)
-        self.b_scan = ttk.Button(foot, text="Scan chosen frames",
+        self.b_scan = ttk.Button(buttons, text="Scan chosen frames",
                                  command=self._scan)
         self.b_scan.pack(side="right", padx=6)
+
+        self._build_options(outer)
 
         # Bound after the cells exist: `_scrolls` walks the children it finds.
         gui._scrolls(self.canvas,
@@ -15442,7 +16231,11 @@ class _ContactSheet:
                      precise=lambda dx, dy: _scroll_pixels(self.canvas, dx, dy))
         self.rebind()
         self.canvas.focus_set()
+        self._drawn_for = (self._film(), self._infrared())
+        if self.common_on:
+            self._show_exposure()
         self._changed()
+        self._fit_window()
 
     # -- what the roll will be scanned with --------------------------------
 
@@ -15458,7 +16251,9 @@ class _ContactSheet:
         """
         frame = ttk.Labelframe(parent, text="Scan the chosen frames with",
                                padding=(8, 4))
-        frame.pack(fill="x", pady=(8, 0))
+        # From the bottom, above the footer and ahead of the body: see
+        # `__init__`.
+        frame.pack(side="bottom", fill="x", pady=(8, 0), before=self._host)
 
         top = ttk.Frame(frame)
         top.pack(fill="x")
@@ -15483,7 +16278,11 @@ class _ContactSheet:
         pick("prescan", "predpi", [str(d) for d in PRESCAN_LADDER], 6,
              readonly=False)
         pick("film", "film", FILM_TYPES, 11)
-        pick("meter", "meter", METER_MODES, 8)
+        # Greyed while the switch below is on (`_sync_options`): the roll is
+        # then scanned at the sheet's exposure and metered by nobody.
+        self.c_meter = pick("meter", "meter", METER_MODES, 8)
+        self.l_meter = ttk.Label(top, foreground="#8a6d00")
+        self.l_meter.pack(side="left")
 
         bottom = ttk.Frame(frame)
         bottom.pack(fill="x", pady=(4, 0))
@@ -15505,13 +16304,482 @@ class _ContactSheet:
         self.l_blind = ttk.Label(bottom, foreground="#8a6d00")
         self.l_blind.pack(side="left")
 
+        self._build_common(frame)
+
         self.l_options = ttk.Label(frame, foreground="#8a6d00", wraplength=900,
                                    justify="left")
         self.l_options.pack(anchor="w", pady=(4, 0))
 
     def scan_options(self) -> dict:
-        """What this sheet says the roll should be scanned with."""
-        return {key: var.get() for key, var in self.v_options.items()}
+        """What this sheet says the roll should be scanned with.
+
+        Never ``fixed``: that is the switch's (`commission`), set on the
+        `Roll` as it is handed over, and this is what is stored and compared
+        with the main window's own box."""
+        out = {key: var.get() for key, var in self.v_options.items()}
+        if out.get("meter") not in METER_MODES:
+            out["meter"] = self.gui.v_meter.get()
+        return out
+
+    # -- one exposure for the whole roll ------------------------------------
+
+    def _build_common(self, frame) -> None:
+        """The switch, and beneath it -- only while it is on -- the rule, the
+        four sliders and the one line saying what would be sent.
+
+        The sliders read like a print editor: right is a brighter print, and a
+        red one to the right is a redder one. Which way that moves the scan
+        is `contact`'s to say and the hint under them says it."""
+        self._common_row = ttk.Frame(frame)
+        self._common_row.pack(fill="x", pady=(6, 0))
+        self.v_common = tk.BooleanVar(value=self.common_on)
+        ttk.Checkbutton(self._common_row, text="meter all frames the same",
+                        variable=self.v_common,
+                        command=self._common_toggled).pack(side="left")
+        # Beta (Stefan's call, 2026-12-05): beside the switch whether it is
+        # on or off, so it is never turned on without the word having been
+        # seen; what is rough about it is said in the panel (`l_beta`).
+        self.l_badge = ttk.Label(self._common_row, text=contact.BETA_BADGE,
+                                 foreground=BETA_INK, font=_font(11, bold=True))
+        self.l_badge.pack(side="left", padx=(6, 0))
+        ttk.Label(self._common_row, foreground="#777",
+                  text="  one exposure for the whole roll, chosen here; no "
+                  "frame is metered").pack(side="left")
+
+        panel = self.p_common = ttk.Frame(frame)
+        self.l_beta = ttk.Label(panel, text=contact.BETA_NOTE,
+                                foreground=BETA_INK, wraplength=900,
+                                justify="left")
+        self.l_beta.pack(anchor="w", pady=(4, 0))
+        line = ttk.Frame(panel)
+        line.pack(fill="x", pady=(4, 0))
+        ttk.Label(line, text="default exposure").pack(side="left")
+        self.v_rule = tk.StringVar(value=self.common.rule)
+        rule = ttk.Combobox(line, textvariable=self.v_rule, width=10,
+                            values=list(contact.RULES), state="readonly")
+        rule.pack(side="left", padx=(4, 12))
+        rule.bind("<<ComboboxSelected>>", lambda _e: self._rule_changed())
+        self.c_rule = rule
+        # Wrapped, so the row asks for ~720 px rather than the ~1000 its
+        # one line did.
+        ttk.Label(line, foreground="#777", wraplength=520, justify="left",
+                  text=("from the walk's prescans. The pictures show the "
+                        "print, inverted for a negative, whatever the main "
+                        "window's invert is set to.")).pack(side="left")
+
+        grid = ttk.Frame(panel)
+        grid.pack(fill="x", pady=(2, 0))
+        self.v_stops: dict[str, tk.DoubleVar] = {}
+        self.l_stops: dict[str, tk.StringVar] = {}
+        self.c_stops: dict[str, ttk.Scale] = {}
+        first = (self.common.overall, *self.common.channels)
+        for row, (key, label, limit) in enumerate((
+                ("overall", "overall (brighter \u2192)", COMMON_OVERALL_STOPS),
+                ("red", "red (redder \u2192)", COMMON_CHANNEL_STOPS),
+                ("green", "green (greener \u2192)", COMMON_CHANNEL_STOPS),
+                ("blue", "blue (bluer \u2192)", COMMON_CHANNEL_STOPS))):
+            ttk.Label(grid, text=label, width=22).grid(row=row, column=0,
+                                                       sticky="w")
+            var = tk.DoubleVar(value=first[row])
+            readout = tk.StringVar(value=f"{first[row]:+.2f}")
+            scale = ttk.Scale(grid, from_=-limit, to=limit, variable=var,
+                              orient="horizontal", length=320,
+                              command=lambda _v: self._slider_moved())
+            scale.grid(row=row, column=1, sticky="w", padx=4)
+            # Back to nothing: a double-click, as a print editor's slider.
+            scale.bind("<Double-Button-1>",
+                       lambda _e, k=key: self._slider_reset(k) or "break")
+            ttk.Label(grid, textvariable=readout, width=7).grid(row=row,
+                                                                column=2)
+            ttk.Label(grid, foreground="#777", text="stops").grid(row=row,
+                                                                  column=3,
+                                                                  sticky="w")
+            self.v_stops[key], self.l_stops[key], self.c_stops[key] = (
+                var, readout, scale)
+        self.l_hint = ttk.Label(panel, foreground="#777")
+        self.l_hint.pack(anchor="w", pady=(2, 0))
+        self.l_exposure = ttk.Label(panel, wraplength=900, justify="left")
+        self.l_exposure.pack(anchor="w", pady=(2, 0))
+        # The strip taken again at this exposure, to judge the frames on
+        # what the scan will hold rather than on a prediction from the
+        # walk's 8-bit prescans.
+        looking = ttk.Frame(panel)
+        looking.pack(fill="x", pady=(4, 0))
+        self.b_look = ttk.Button(looking, text="Prescan again at this exposure",
+                                 command=self._look)
+        self.b_look.pack(side="left")
+        self.l_looks = ttk.Label(looking, foreground="#777", wraplength=700,
+                                 justify="left")
+        self.l_looks.pack(side="left", padx=(8, 0))
+        if self.common_on:
+            panel.pack(fill="x", after=self._common_row)
+        self._show_looks()
+
+    def _film(self) -> str:
+        """The film the sheet is set to: its own box once built, what it
+        was opened with while its cells are being drawn."""
+        var = self.v_options.get("film")
+        return str(var.get() if var is not None else self._initial_options.get(
+            "film", self.gui.v_film.get()))
+
+    def _infrared(self) -> bool:
+        var = self.v_options.get("ir")
+        return bool(var.get() if var is not None else self._initial_options.get(
+            "ir", self.gui.v_ir.get()))
+
+    def _walked(self) -> list:
+        """The frames an exposure is decided from: every walked frame the
+        sheet shows that holds a picture. Not the ticked ones -- ticking
+        must not move the default, or ticking a frame to scan it changes the
+        exposure of the frames next to it -- and not the blank places."""
+        return [r for r in self.frames if not is_blank(r)]
+
+    def _stats_of(self, result) -> contact.FrameStats:
+        """One prescan read once for exposure (`contact.frame_stats`), the
+        8-bit corrected picture taken at scale 1.0, and where it stood against
+        the sensor's rail where the result carries that (`rail_read`). Kept
+        against the image it was read from."""
+        held = self._stats.get(result.number)
+        if held is None or held[0] != id(result.image):
+            rail, scale = rail_read(result)
+            held = (id(result.image),
+                    contact.frame_stats(result.image, (1.0, 1.0, 1.0),
+                                        rail=rail, headroom_scale=scale))
+            self._stats[result.number] = held
+        return held[1]
+
+    def _judged_stats(self, result) -> contact.FrameStats:
+        """What a frame is judged on: its look where it has one, read once
+        at what it was taken at, else the walk's prescan (`_stats_of`)."""
+        look = self.looks.get(result.number)
+        if look is None:
+            return self._stats_of(result)
+        held = self._look_stats.get(result.number)
+        if held is None or held[0] != id(look.image):
+            rail, scale = rail_read(look)
+            held = (id(look.image),
+                    contact.frame_stats(look.image, look.taken, rail=rail,
+                                        headroom_scale=scale))
+            self._look_stats[result.number] = held
+        return held[1]
+
+    def _derive(self) -> bool:
+        """Decide the exposure and judge every frame by it. True where there
+        is one; otherwise `exposure` is None and `exposure_error` says why.
+
+        The default and the display cuts depend on the rule, the film,
+        infrared and the frames, and are worked out again only when one of
+        those changes -- **never for a slider**: the cuts are frozen at the
+        default exposure, so that a slider move shifts every frame by the
+        same amount. A slider changes the exposure and the verdicts."""
+        walked = self._walked()
+        film, infrared = self._film(), self._infrared()
+        self.exposure, self.exposure_error, self.verdicts = None, "", {}
+        if not walked:
+            self.exposure_error = ("no walked frame holds a picture to "
+                                   "decide an exposure from")
+            return False
+        try:
+            stats = [self._stats_of(r) for r in walked]
+            key = (self.common.rule, film, infrared,
+                   tuple(id(r.image) for r in walked))
+            if key != self._derived_for or self._default is None:
+                self._default = contact.default_scales(
+                    stats, film, infrared, self.common.rule)
+                at_default = contact.scan_scales(
+                    self._default, contact.Common(rule=self.common.rule),
+                    film, infrared)
+                self._cuts = contact.display_cuts(stats, at_default)
+                self._derived_for = key
+            self.exposure = contact.scan_scales(
+                self._default, self.common, film, infrared)
+            # Judged on the look where there is one; the default and the cuts
+            # above are the walk's alone, whatever has been looked at.
+            self.verdicts = {r.number: contact.judge(self._judged_stats(r),
+                                                     self.exposure)
+                             for r in walked}
+        except ValueError as exc:
+            self.exposure, self.verdicts = None, {}
+            self._derived_for = None
+            self.exposure_error = str(exc)
+            return False
+        return True
+
+    def _base_of(self, result) -> np.ndarray:
+        """The frame's picture at the cell's size, as fractions of the base
+        exposure (`contact.to_base`): turned as the cell is turned, sampled as
+        `_render` samples it, and made again only when the frame is turned
+        or mirrored -- a slider never reads a prescan."""
+        return self._cell_of(result)[0]
+
+    def _cell_of(self, result) -> tuple[np.ndarray, contact.CellRail | None]:
+        """`_base_of`'s picture, and with it the frame's rail fractions at the
+        same size, turned and sampled as the picture is -- one sample of the
+        rail for each pixel drawn, so a pixel is red where *it* clips -- or
+        None where the frame has no raw behind it (`rail_read`)."""
+        look = self.looks.get(result.number)
+        key = (id(result.image), int(result.rotation) % 360,
+               bool(result.flipped), id(look.image) if look else None)
+        held = self._bases.get(result.number)
+        if held is None or held[0] != key:
+            # A look is the same place turned the same way, taken at
+            # another exposure: its pixels over what it was taken at are
+            # the same fractions of the base exposure.
+            source = look if look else result
+            taken = look.taken if look else (1.0, 1.0, 1.0)
+            rail, scale = rail_read(source)
+            held = (key, contact.to_base(
+                self._cell_pixels(result, look.image if look else None),
+                taken, headroom_scale=scale),
+                None if rail is None else contact.cell_rail(
+                    self._cell_pixels(result, rail), taken))
+            self._bases[result.number] = held
+        return held[1], held[2]
+
+    def _common_picture(self, result) -> np.ndarray | None:
+        """The frame as the print at the roll's exposure -- the pixels the
+        scan would clip painted red, a marked frame washed -- or None where
+        the switch is off or no exposure can be decided."""
+        if not self.common_on:
+            return None
+        if self.exposure is None and not self.exposure_error:
+            self._derive()
+        if self.exposure is None or self._cuts is None:
+            return None
+        base, rail = self._cell_of(result)
+        return contact.render(
+            base, self.exposure, self._cuts,
+            invert=contact.print_sign(self.exposure.film) < 0,
+            verdict=self.verdicts.get(result.number), rail=rail)
+
+    def _common_toggled(self) -> None:
+        """The switch: every cell is drawn again, and the options below it
+        change with it. Off, the sheet is what it always was."""
+        self.common_on = bool(self.v_common.get())
+        if self.common_on:
+            self.p_common.pack(fill="x", after=self._common_row)
+        else:
+            self.p_common.pack_forget()
+        self._slider_moved(redraw=False)
+        self.redraw_now()
+        self._changed()
+        self._fit_window()
+
+    def _fit_window(self) -> None:
+        """Grow the window to what its parts ask for, never shrink it.
+
+        The footer and the options are packed so they cannot be clipped
+        off the bottom, but the strip of pictures above them is what gives
+        way, and the common-exposure panel is ~230 px of it: a window that
+        stays at 980x720 with the switch on shows the frames through a slit.
+        Capped at the screen, where the body scrolls as it always did."""
+        try:
+            # More than once: a wrapped label asks for a different height
+            # once the width it wraps at is settled.
+            for _ in range(3):
+                self.top.update_idletasks()
+                have_w, have_h = self.top.winfo_width(), self.top.winfo_height()
+                if have_w <= 1 or have_h <= 1:
+                    have_w, have_h = self._size
+                width = min(max(have_w, self.top.winfo_reqwidth()),
+                            self.top.winfo_screenwidth())
+                height = min(max(have_h, self.top.winfo_reqheight()),
+                             self.top.winfo_screenheight())
+                self._size = (width, height)
+                if (width, height) == (have_w, have_h):
+                    break
+                self.top.geometry(f"{width}x{height}")
+        except tk.TclError:
+            pass
+
+    def _rule_changed(self) -> None:
+        rule = self.v_rule.get()
+        if rule in contact.RULES and rule != self.common.rule:
+            self.common = contact.Common(
+                rule=rule, overall=self.common.overall,
+                channels=self.common.channels)
+            self._slider_moved()
+
+    def _slider_reset(self, key: str) -> None:
+        self.v_stops[key].set(0.0)
+        self._slider_moved()
+
+    def _slider_moved(self, redraw: bool = True) -> None:
+        """A slider moved, or the rule: take every slider as it is -- held
+        to its step -- decide the exposure again, and draw the cells once
+        the moves stop (`_schedule_redraw`)."""
+        values = {}
+        for key, limit in (("overall", COMMON_OVERALL_STOPS),
+                           ("red", COMMON_CHANNEL_STOPS),
+                           ("green", COMMON_CHANNEL_STOPS),
+                           ("blue", COMMON_CHANNEL_STOPS)):
+            snapped = snap_stops(self.v_stops[key].get(), limit)
+            if abs(snapped - float(self.v_stops[key].get())) > 1e-9:
+                self.v_stops[key].set(snapped)
+            self.l_stops[key].set(f"{snapped:+.2f}")
+            values[key] = snapped
+        self.common = contact.Common(
+            rule=self.common.rule, overall=values["overall"],
+            channels=(values["red"], values["green"], values["blue"]))
+        self.v_rule.set(self.common.rule)
+        if self.common_on:
+            self._derive()
+            self._show_exposure()
+            if redraw:
+                self._schedule_redraw()
+        self.gui._keep_sheet_soon()
+
+    def apply_common(self, state: dict) -> None:
+        """Put a stored block (`clean_common`) into the switch and the
+        sliders, and draw."""
+        shown = clean_common(state)
+        self.v_common.set(bool(shown.get("on")))
+        self.v_rule.set(shown.get("rule", contact.RULES[0]))
+        self.common = contact.Common(rule=self.v_rule.get())
+        self.v_stops["overall"].set(shown.get("overall", 0.0))
+        for key, value in zip(("red", "green", "blue"),
+                              shown.get("channels", (0.0, 0.0, 0.0))):
+            self.v_stops[key].set(value)
+        self._common_toggled()
+
+    def _show_exposure(self) -> None:
+        """The one line under the sliders: what would be sent, from the
+        `contact.Exposure` the picture is drawn by."""
+        if self.exposure is None:
+            self.l_exposure.configure(
+                text=f"No exposure: {self.exposure_error}", foreground="#e0302a")
+        else:
+            self.l_exposure.configure(text=exposure_said(self.exposure),
+                                      foreground="#444")
+        self.l_hint.configure(text=print_hint(self._film()))
+        self._show_looks()
+
+    def _show_looks(self) -> None:
+        """The line beside the look button, and the button: offered where
+        an exposure is decided, which is what a look is taken at."""
+        self.b_look.configure(
+            state="normal" if self.exposure is not None else "disabled")
+        self.l_looks.configure(text=looks_said(
+            self.looks, [r.number for r in self._walked()], self.exposure))
+
+    def take_look(self, look: SheetLook) -> None:
+        """A place's look prescan arrived (`ScannerGui.take_look`): it
+        judges and draws that frame from now on, and only that frame is
+        drawn again. The default and the cuts are the walk's and stay."""
+        number = look.number
+        if not any(r.number == number for r in self.frames):
+            return
+        self.looks[number] = look
+        self._look_stats.pop(number, None)
+        self._bases.pop(number, None)
+        if self.common_on:
+            self._derive()
+            self._show_exposure()
+            self._schedule_redraw()
+        else:
+            self._show_looks()
+
+    def _look(self) -> None:
+        """The button: take the ticked frames again at this exposure."""
+        self.gui.on_look_chosen(self.chosen(), self.look_commission(),
+                                self.scan_options())
+
+    def look_commission(self) -> dict | None:
+        """What a look is sent for `ScannerGui.on_look_chosen`: None where
+        the switch is off, else ``{"scales", "decision", "film", "infrared",
+        "said", "capped"}`` -- the RGB prescan that shows what the roll's
+        exposure will hold (`contact.look_scales`), with scales None and the
+        reason in ``said`` where no exposure could be decided."""
+        commission = self.commission()
+        if commission is None or commission["scales"] is None:
+            return commission
+        exposure = self.exposure
+        assert exposure is not None
+        look = contact.look_scales(exposure)
+        return {
+            "scales": tuple(float(v) for v in look.scales),
+            "decision": look_decision(exposure, look, self.common),
+            "film": exposure.film, "infrared": exposure.infrared,
+            "said": look_exposure_said(look),
+            "scan_said": exposure_said(exposure),
+            "capped": tuple(look.capped), "notes": tuple(look.notes),
+        }
+
+    def _schedule_redraw(self) -> None:
+        """Draw every cell again -- once, however many moves came first. A
+        drag sends dozens a second and each would otherwise draw every cell
+        from the start; the one pending is cancelled and made again."""
+        if self._redraw_job is not None:
+            try:
+                self.top.after_cancel(self._redraw_job)
+            except tk.TclError:
+                pass
+        self._redraw_job = self.top.after(COMMON_REDRAW_MS, self._redraw)
+
+    def redraw_now(self) -> None:
+        """Any pending draw cancelled and done now."""
+        if self._redraw_job is not None:
+            try:
+                self.top.after_cancel(self._redraw_job)
+            except tk.TclError:
+                pass
+            self._redraw_job = None
+        self._redraw()
+
+    def _redraw(self) -> None:
+        """Every cell, from what is in memory: the exposure and verdicts
+        derived again, each picture drawn through `_render` and each caption
+        said again. The prescans are not read."""
+        self._redraw_job = None
+        if not self.alive():
+            return
+        if self.common_on:
+            self._derive()
+            self._show_exposure()
+        self._drawn_for = (self._film(), self._infrared())
+        for result in self.frames:
+            picture = self._pictures.get(result.number)
+            if picture is not None:
+                picture.configure(image=self._render(result))
+            self._refresh_caption(result.number)
+        self._changed()
+
+    def commission(self) -> dict | None:
+        """The roll's exposure as the switch decides it, for
+        `ScannerGui.on_scan_chosen`: None where it is off, else ``{"scales",
+        "decision", "said"}`` -- the scales the roll is sent (None where no
+        exposure could be decided, which the session refuses in words, as it
+        refuses a ``fixed`` roll with none), the decision as
+        `DirectScanner.fixed_exposure_record` reads it, and the line the
+        dialog says."""
+        if not self.common_on:
+            return None
+        if self.exposure is None:
+            self._derive()
+        exposure = self.exposure
+        if exposure is None:
+            return {"scales": None, "decision": None,
+                    "said": f"no exposure could be decided: "
+                            f"{self.exposure_error}"}
+        return {
+            "scales": tuple(float(v) for v in exposure.scales[:3]),
+            "decision": {
+                "rule": self.common.rule,
+                "overall": float(self.common.overall),
+                "channels": [float(v) for v in self.common.channels],
+                "blue_gain": exposure.blue_gain,
+                "blue_gain_short": exposure.blue_gain_short,
+                "limited": list(exposure.limited),
+            },
+            "film": exposure.film, "infrared": exposure.infrared,
+            "said": exposure_said(exposure),
+        }
+
+    def common_state(self) -> dict:
+        """The switch and the sliders in plain types, for reopening."""
+        return {"on": bool(self.common_on), "rule": self.common.rule,
+                "overall": float(self.common.overall),
+                "channels": [float(v) for v in self.common.channels]}
 
     def _sync_options(self) -> None:
         """The tie greyed while infrared is off, as the main window's is --
@@ -15524,6 +16792,14 @@ class _ContactSheet:
         film = str(self.v_options["film"].get())
         self.l_blind.configure(
             text=infrared_blind_said(film) if infrared else "")
+        # Metered by nobody while every frame is taken at the sheet's one
+        # exposure: the box says so rather than offering a choice the roll
+        # would ignore, and goes back as it was when the switch is off.
+        self.c_meter.configure(
+            state="disabled" if self.common_on else "readonly")
+        self.l_meter.configure(
+            text=("scanned at the sheet's exposure; not metered"
+                  if self.common_on else ""))
 
     def _options_differ(self) -> list[str]:
         """Which of them the main window would have done differently.
@@ -15775,6 +17051,23 @@ class _ContactSheet:
                           "frame of the film")
         self._changed()
 
+    def _cell_pixels(self, result, image: np.ndarray | None = None
+                     ) -> np.ndarray:
+        """The prescan turned the way the frame is, at the cell's size --
+        ``image`` where it is its look, in place of the walk's.
+
+        preview.sample, not preview.fit: fit decimates by whole integers only,
+        so a 428 px prescan asked to fill a 210 px cell comes back 143 px wide
+        -- a third of the space, and softer than it needs to be. sample scales
+        fractionally and fills the cell."""
+        turned = preview.orient(result.image if image is None else image,
+                                result.rotation, result.flipped)
+        scale = min(self.CELL / max(turned.shape[1], 1),
+                    self.CELL / max(turned.shape[0], 1))
+        return preview.sample(turned, scale, 0.0, 0.0,
+                              max(1, int(turned.shape[1] * scale)),
+                              max(1, int(turned.shape[0] * scale)))
+
     def _render(self, result) -> tk.PhotoImage:
         """This frame's thumbnail, the way up it is currently turned.
 
@@ -15787,16 +17080,17 @@ class _ContactSheet:
         -- a third of the space, and softer than it needs to be. sample scales
         fractionally and fills the cell.
         """
-        turned = preview.orient(result.image, result.rotation, result.flipped)
-        scale = min(self.CELL / max(turned.shape[1], 1),
-                    self.CELL / max(turned.shape[0], 1))
-        arr = preview.render(
-            preview.sample(turned, scale, 0.0, 0.0,
-                           max(1, int(turned.shape[1] * scale)),
-                           max(1, int(turned.shape[0] * scale))),
-            "RGB", self.gui.v_invert.get(),
-            cuts=(preview.channel_levels(result.levels, "RGB")
-                  if getattr(result, "levels", None) is not None else None))
+        # With "meter all frames the same" on, the frame is the print at the
+        # roll's exposure (`_common_picture`), drawn from its picture in
+        # memory; off, or where no exposure can be decided, it is stretched
+        # frame by frame as it always was.
+        arr = self._common_picture(result)
+        if arr is None:
+            arr = preview.render(
+                self._cell_pixels(result),
+                "RGB", self.gui.v_invert.get(),
+                cuts=(preview.channel_levels(result.levels, "RGB")
+                      if getattr(result, "levels", None) is not None else None))
         # The detector's edges, on the picture itself -- the only lines a cell
         # carries, so every line on the sheet is the detector's reading.
         arr = paint_edges(arr, self.edges.get(result.number), result.rotation,
@@ -16146,9 +17440,15 @@ class _ContactSheet:
         place = self._place_said(number)
         if place:
             said = f"{place}\n{said}"
-        caption.configure(text=said, foreground={
+        # What the roll's one exposure would do to this frame, where it is
+        # on and spoils it: said under the picture in words (`contact`).
+        verdict = self.verdicts.get(number) if self.common_on else None
+        reasons = verdict.reasons if verdict is not None and verdict.marked else ()
+        said, colour = marked_caption(said, colour, reasons)
+        caption.configure(text=said, wraplength=self.CELL if reasons else 0,
+                          foreground={
             "DONE": self.DONE, "CHOSEN": self.CHOSEN, "WARN": self.WARN,
-            "CLAMPED": self.WARN}.get(colour, "#777"))
+            "CLAMPED": self.WARN, "MARKED": MARK_INK}.get(colour, "#777"))
 
     def adjusted(self) -> dict:
         """The positions set by hand, keyed by frame number."""
@@ -16267,6 +17567,10 @@ class _ContactSheet:
             # a sheet reopened for a strip comes back describing the same scan
             # it described when it was closed.
             "options": self.scan_options(),
+            # Only once it says something: a sheet that never used it keeps
+            # the state it always had.
+            **({"common": self.common_state()}
+               if self.common_on or self.common != contact.Common() else {}),
         }
 
     def _dismiss(self) -> None:
@@ -16346,6 +17650,9 @@ class _ContactSheet:
         # because those are what its button will ask for -- its metering
         # too, which it left out.
         options = self.scan_options() if self.v_options else {}
+        if self.common_on:
+            # Metered by nobody: costed as the roll will be run.
+            options["meter"] = METER_FIXED
         cost, refused = self.gui._sheet_cost(options)
         said = ""
         if picked and refused:
@@ -16357,10 +17664,18 @@ class _ContactSheet:
             if total.holds:
                 said += (f", up to {_duration(total.holds)} more if every "
                          f"hold takes its {MAX_HOLD_MOVES} moves")
+        if self.common_on and self.exposure is not None:
+            said += f"   ·   {marks_said(self.verdicts.values())}"
         self.v_count.set(f"{len(picked)} of {len(self.frames)} chosen{said}")
         self.b_scan.configure(state="normal" if picked else "disabled")
         if self.v_options:
             self._sync_options()
+            # A film or infrared changed under the switch moves the sign of
+            # the sliders and the blue ratio: every cell is drawn again.
+            if (self.common_on and self._drawn_for is not None
+                    and self._drawn_for != (self._film(), self._infrared())):
+                self._drawn_for = (self._film(), self._infrared())
+                self._schedule_redraw()
             differ = self._options_differ()
             self.l_options.configure(
                 text=("Not what the main window is set to: "
@@ -16383,7 +17698,8 @@ class _ContactSheet:
                     if note is not None}
         if not self.gui.on_scan_chosen(picked, approved, options,
                                        readings=self.proposals,
-                                       detected=detected):
+                                       detected=detected,
+                                       exposure=self.commission()):
             return
         if self._adjuster is not None and self._adjuster.alive():
             self._adjuster.top.destroy()

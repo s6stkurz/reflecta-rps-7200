@@ -19,7 +19,7 @@ from rps7200 import library, tiff
 from rps7200.demo import DemoScanner
 from rps7200.export import to_8bit
 from rps7200.library import FilmNotes
-from rps7200.protocol import units_for_param
+from rps7200.protocol import DEPTH_8, units_for_param
 
 
 def entry(root, channels=3, lines=6, width=8, film="negative", dpi=900,
@@ -1933,19 +1933,24 @@ def test_another_librarys_likenesses_are_kept(tmp_path):
 
 
 def calibrated_entry(root, lines=8, width=12, channels=3, dpi=900,
-                     prescan=None, seed=5):
+                     prescan=None, seed=5, high=60000, image=None):
     """An entry as the scanner files one: raw pixels, their bytes, and the
     reference and mask that correct them.
 
     The reference varies column to column and the mask reads every other CCD
     column, as a pass below the native resolution does -- so a correction
     applied at the wrong columns shows, where a flat one would hide it.
+    ``image`` is the raw pass itself, where a test wants one of its own
+    (``lines``, ``width`` and ``channels`` then follow it).
     """
     from rps7200.direction import encode_index
     from rps7200.shading import MASK_USED, ShadingReference
 
     rng = np.random.default_rng(seed)
-    image = rng.integers(2000, 60000, (lines, width, channels), dtype=np.uint16)
+    if image is None:
+        image = rng.integers(2000, high, (lines, width, channels),
+                             dtype=np.uint16)
+    lines, width, channels = image.shape
     ccd = 2 * width + 4
     mask = bytearray([0x70]) * ccd
     for j in range(width):
@@ -3075,3 +3080,643 @@ def test_each_films_first_strip_has_its_blank_place(tmp_path, monkeypatch):
     assert [f.blank for f in first] == [False, True, False]
     assert [f.blank for f in other] == [False, True, False]
     assert [f.blank for f in again] == [False, False, False]
+
+
+# --- the stand-in answers the exposure it is asked for ----------------------
+#
+# A stored picture is the film as the device sees it at its base exposure.
+# A pass takes it by the exposure it sends over that base: at 1.0 it is the
+# stored picture bit for bit, and away from it, `(raw - dark) * k + dark`
+# clipped at the rail -- which is what lets the driver's own metering meet a
+# picture that answers it.
+
+
+def _independent_scale(truth, reference, mask, factors):
+    """What an exposure does to a stored picture, written out here and not
+    taken from `shading.scale_exposure`, which the stand-in calls."""
+    from rps7200.shading import build_width_to_loc
+
+    out = truth.copy()
+    loc = build_width_to_loc(mask, truth.shape[1])
+    for c, k in enumerate(factors):
+        dark = reference.dark[c][loc][None, :]
+        vals = (truth[..., c].astype(np.float64) - dark) * k + dark
+        out[..., c] = np.clip(vals, 0, 65535).astype(np.uint16)
+    return out
+
+
+def _exposed_pass(tmp_path, scale=1.0, channels=3, infrared=False, **scan_kw):
+    path, truth, reference, mask = calibrated_entry(tmp_path, channels=channels)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    image, meta = s.scan(resolution=900, infrared=infrared, keep_raw=True,
+                         exposure_scale=scale, **scan_kw)
+    raw = s.last_pixels_raw
+    s.close()
+    return raw, image, meta, truth, reference, mask
+
+
+@pytest.mark.parametrize("channels,infrared", [(3, False), (4, True)])
+def test_a_pass_at_the_base_exposure_is_the_stored_bytes_bit_for_bit(
+        tmp_path, channels, infrared):
+    """The default, and an explicit 1.0: nothing about the stored picture
+    moves, RGB or RGBI, and the record says nothing was applied."""
+    raw, _image, meta, truth, _ref, _mask = _exposed_pass(
+        tmp_path, 1.0, channels, infrared)
+    assert np.array_equal(raw, truth)
+    exposure = meta["demo_fit"]["exposure"]
+    assert exposure["applied"] is False
+    assert exposure["factors"] == [1.0] * channels
+
+
+def test_an_8_bit_pass_at_the_base_exposure_is_the_stored_picture_reduced(
+        tmp_path):
+    _path, truth, _ref, _mask = calibrated_entry(tmp_path)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    s.scan(resolution=900, infrared=False, keep_raw=True, depth=DEPTH_8)
+    raw = s.last_pixels_raw
+    s.close()
+    assert np.array_equal(raw, to_8bit(truth))
+
+
+def test_twice_the_exposure_is_the_picture_doubled_about_its_dark_and_clipped(
+        tmp_path):
+    raw, _image, meta, truth, reference, mask = _exposed_pass(tmp_path, 2.0)
+    want = _independent_scale(truth, reference, mask, [2.0] * 3)
+    assert np.array_equal(raw, want)
+    assert (want == 65535).any() and (truth < 30000).any(), (
+        "the fixture has samples that clip and samples that do not")
+    assert (raw[truth < 25000] > truth[truth < 25000]).all()
+    exposure = meta["demo_fit"]["exposure"]
+    assert exposure["applied"] is True
+    assert exposure["asked"] == 2.0 and exposure["sent"] == [19208, 13012, 13012]
+    assert exposure["factors"] == [2.0, 2.0, 2.0]
+
+
+def test_each_channel_takes_the_scale_it_was_asked_for(tmp_path):
+    raw, _image, meta, truth, reference, mask = _exposed_pass(
+        tmp_path, [2.0, 1.0, 0.5])
+    assert np.array_equal(raw, _independent_scale(truth, reference, mask,
+                                                  [2.0, 1.0, 0.5]))
+    assert np.array_equal(raw[..., 1], truth[..., 1]), "green asked for no change"
+    assert (raw[..., 2] < truth[..., 2]).all(), "blue asked for half"
+    assert meta["demo_fit"]["exposure"]["asked"] == [2.0, 1.0, 0.5]
+
+
+def test_blue_held_back_by_its_gain_comes_back_dimmer(tmp_path):
+    """The metering record's `blue_gain`, through the driver's `pass_settings`
+    and `blue_gain_response`: gain 1 is x0.729 on blue and nothing on red or
+    green, and the gain written is the one the record carries."""
+    from rps7200.direct import blue_gain_response
+
+    record = {"blue_gain": 1, "infrared": False}
+    raw, _image, meta, truth, reference, mask = _exposed_pass(
+        tmp_path, 1.0, metering=record)
+    factor = blue_gain_response(1) / blue_gain_response(21)
+    assert factor == pytest.approx(0.729)
+    assert np.array_equal(raw, _independent_scale(
+        truth, reference, mask, [1.0, 1.0, factor]))
+    assert meta["gain"][2] == 1 and meta["gain"][:2] == [40, 33]
+    exposure = meta["demo_fit"]["exposure"]
+    assert exposure["blue_gain"] == 1
+    assert exposure["factors"][2] == pytest.approx(factor)
+
+
+def test_blue_asked_for_under_the_scanners_shortest_exposure_gets_the_shortest(
+        tmp_path):
+    """The scanner raises blue to about `BLUE_EXPOSURE_FLOOR` without a word,
+    so asking for less changes nothing more."""
+    from rps7200.direct import BLUE_EXPOSURE_FLOOR, DirectScanner
+
+    low, _i, meta_low, *_ = _exposed_pass(tmp_path, [1.0, 1.0, 0.1])
+    base = DirectScanner.BASE_EXPOSURE[2]
+    assert meta_low["demo_fit"]["exposure"]["factors"][2] == pytest.approx(
+        BLUE_EXPOSURE_FLOOR / base)
+    assert meta_low["exposure"][2] < BLUE_EXPOSURE_FLOOR, "what was sent"
+    # And it is the same picture as asking for the floor itself.
+    floor = BLUE_EXPOSURE_FLOOR / base
+    other, *_ = _exposed_pass(tmp_path / "again", [1.0, 1.0, floor])
+    assert np.array_equal(low, other)
+
+
+def _metered_for(infrared, headroom=5.2):
+    return {"infrared": infrared, "blue_gain": None,
+            "blue_headroom": headroom if infrared else None}
+
+
+def test_blue_of_a_metered_rgbi_pass_is_brighter_by_the_drivers_headroom(
+        tmp_path):
+    """Metering aims blue lower by `blue_rgbi_headroom` because an RGBI pass
+    brings it back that much brighter: a pass metered for RGBI from an RGB
+    stored picture has it, and one nobody metered does not."""
+    from rps7200.direct import blue_rgbi_headroom
+
+    headroom = blue_rgbi_headroom("negative")
+    raw, _i, meta, truth, reference, mask = _exposed_pass(
+        tmp_path / "metered", 1.0, 3, False)
+    raw_i, _i, meta_i, truth_i, *_ = _exposed_pass(
+        tmp_path / "unmetered", 1.0, 3, True)
+    assert meta_i["demo_fit"]["exposure"]["blue_rgbi_headroom"] is None
+    assert np.array_equal(raw_i[..., :3], truth_i), "unmetered: the stored picture"
+
+    raw_m, _i, meta_m, truth_m, reference_m, mask_m = _exposed_pass(
+        tmp_path / "rgbi", 1.0, 3, True, metering=_metered_for(True, headroom))
+    assert np.array_equal(raw_m[..., :2], truth_m[..., :2])
+    assert np.array_equal(raw_m[..., 2], _independent_scale(
+        truth_m, reference_m, mask_m, [1.0, 1.0, headroom])[..., 2])
+    assert meta_m["demo_fit"]["exposure"]["blue_rgbi_headroom"] == headroom
+
+
+def test_a_stored_rgbi_picture_is_rgb_blue_over_the_headroom_for_a_metered_pass(
+        tmp_path):
+    """Its blue is already an RGBI blue: a metered RGB pass sees it that
+    much dimmer, and a metered RGBI pass takes it as it is."""
+    headroom = 5.2
+    raw_rgbi, _i, meta_i, truth, reference, mask = _exposed_pass(
+        tmp_path / "a", 1.0, 4, True, metering=_metered_for(True, headroom))
+    assert np.array_equal(raw_rgbi, truth), "metered RGBI from RGBI: as stored"
+    assert meta_i["demo_fit"]["exposure"]["applied"] is False
+
+    raw_rgb, _i, meta, truth, reference, mask = _exposed_pass(
+        tmp_path / "b", 1.0, 4, False, metering=_metered_for(False))
+    assert np.array_equal(raw_rgb[..., :2], truth[..., :2])
+    assert np.array_equal(raw_rgb[..., 2], _independent_scale(
+        truth, reference, mask, [1.0, 1.0, 1 / headroom, 1.0])[..., 2])
+
+
+def _fit_source(pixels, entry_name="stored", file="scan.tif", corrected=True):
+    return {"pixels": pixels, "dpi": 900, "reference": None, "ccd_mask": None,
+            "entry": entry_name, "file": file, "corrected": corrected}
+
+
+def test_a_picture_stored_corrected_is_scaled_as_corrected_pixels(tmp_path):
+    """No dark behind it: it is a plain multiply, clipped at the rail."""
+    stored = np.random.default_rng(3).integers(
+        1000, 20000, (6, 9, 3), dtype=np.uint16)
+    s = DemoScanner(tmp_path / "none", speed=1e9)
+    exposure = s._exposure_of(2.0, s.get_gain_offset().scaled(2.0), None,
+                              "negative", 3, _fit_source(stored))
+    raw, reference, mask = s._fit(_fit_source(stored), 900, 3, 16, exposure)
+    assert reference is None and mask is None
+    assert np.array_equal(raw, (stored.astype(np.uint32) * 2).astype(np.uint16))
+    assert s._fitted["exposure"]["applied"] is True
+
+
+def test_the_blank_place_and_the_test_card_are_left_as_they_are(tmp_path):
+    """Neither is a stored film: no scale was ever applied to them, however
+    much is asked."""
+    s = DemoScanner(tmp_path / "none", speed=1e9)
+    for source in (s._flat(3), s._pixels(3, "negative")):
+        exposure = s._exposure_of(4.0, s.get_gain_offset().scaled(4.0), None,
+                                  "negative", 3, source)
+        raw, _ref, _mask = s._fit(source, source["dpi"], 3, 8, exposure)
+        want = _at_depth_of(source["pixels"])
+        assert np.array_equal(raw, want), source["file"]
+        recorded = s._fitted["exposure"]
+        assert recorded["applied"] is False and "no stored film" in recorded[
+            "not_applied"]
+
+
+def _at_depth_of(pixels):
+    from rps7200.demo import _at_depth
+
+    return _at_depth(pixels, 8)
+
+
+def test_what_a_pass_was_exposed_at_is_filed_with_it(tmp_path):
+    path, truth, reference, mask = calibrated_entry(tmp_path)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    _image, meta = s.scan(resolution=900, infrared=False, keep_raw=True,
+                          exposure_scale=2.0)
+    capture = s.capture_record()
+    s.close()
+    out = library.save(s.last_pixels_raw, meta, root=tmp_path / "out",
+                       film=FilmNotes(), **capture)
+    record = json.loads((out / "scan.json").read_text(encoding="utf-8"))
+    recorded = record["extra"]["demo_fit"]["exposure"]
+    assert recorded["factors"] == [2.0, 2.0, 2.0] and recorded["applied"]
+    assert library.reconstruct(out)[1].startswith("identical")
+
+
+def _negative_entry(root, levels, dpi=300, lines=40, width=60, seed=11,
+                    light=40000.0):
+    """A stored negative at the device's base exposure: each channel's level
+    as a share of the rail, with texture, a dark of 150 counts and a flat
+    reference -- so the correction is the dark taken off and nothing more."""
+    from rps7200.direction import encode_index
+    from rps7200.shading import MASK_USED, ShadingReference
+
+    rng = np.random.default_rng(seed)
+    channels = len(levels)
+    texture = rng.uniform(0.85, 1.0, (lines, width, channels))
+    image = np.clip(np.asarray(levels)[None, None, :] * 65535 * texture,
+                    0, 65535).astype(np.uint16)
+    reference = ShadingReference(
+        ref={c: np.full(width, light) for c in range(4)},
+        mean={c: 40000.0 for c in range(4)}, pixels_per_line=width,
+        dark={c: np.full(width, 150.0) for c in range(4)},
+        dark_mean={c: 150.0 for c in range(4)})
+    meta = {"resolution_dpi": dpi, "channels": channels, "film": "negative",
+            "channel_order": list("RGBI"[:channels]), "width": width,
+            "height": lines, "bytes_per_line": width * 2, "depth": 16}
+    return library.save(
+        image, meta, root=root, film=FilmNotes(frame="demo"),
+        reference=reference, ccd_mask=bytes([MASK_USED]) * width,
+        raw=encode_index(image),
+        raw_layout={"format": "index", "bytes_per_line": width * 2,
+                    "line_stride": width * 2 + 2, "index_header": 2,
+                    "width": width, "lines": lines, "channels": channels})
+
+
+def _levels_of(image):
+    from rps7200.framing import metering_slice
+
+    crop = image[metering_slice(image)]
+    return [float(np.percentile(crop[..., c], 99.5)) / 65535
+            for c in range(crop.shape[2])]
+
+
+@pytest.mark.parametrize("stored,infrared", [
+    ((0.22, 0.14, 0.09), False),          # an RGB negative, scanned RGB
+    ((0.22, 0.14, 0.09), True),           # ... scanned RGBI: blue aimed lower
+    ((0.74, 0.75, 0.74, 0.6), True),      # a metered RGBI scan, shown again
+    ((0.74, 0.75, 0.74, 0.6), False),     # ... and scanned RGB
+])
+def test_the_demos_metering_lands_each_channel_where_it_aimed(
+        tmp_path, pass_shapes, stored, infrared):
+    """The driver's own metering, probing a stored negative that now answers
+    the scale: R, G and B land at the target (blue lower where RGBI follows),
+    within the driver's tolerance, and the probes do not loop."""
+    from rps7200.direct import (
+        EXPOSURE_TARGET,
+        OVER_TARGET_TOLERANCE,
+        DirectScanner,
+        blue_rgbi_headroom,
+    )
+
+    pass_shapes({300: (40, 60)})
+    _negative_entry(tmp_path, stored)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    image, meta = s.scan(resolution=300, infrared=infrared, auto_exposure=True,
+                         depth=16)
+    s.close()
+    record = meta["metering"]
+    assert record["simulated"] is True and len(record["rounds"]) <= 3
+    assert not any(any(r["clipped"]) for r in record["rounds"])
+    targets = DirectScanner.metering_targets(
+        3, EXPOSURE_TARGET, infrared, blue_rgbi_headroom("negative"))
+    # The pass's own blue is RGBI-bright where infrared was asked for.
+    aimed = [targets[0], targets[1], EXPOSURE_TARGET]
+    for level, target in zip(_levels_of(image)[:3], aimed):
+        assert target - 0.08 - 0.02 <= level <= target + OVER_TARGET_TOLERANCE, (
+            _levels_of(image), aimed)
+    assert meta["demo_fit"]["exposure"]["asked"] == pytest.approx(
+        record["scales"], abs=1e-3)
+
+
+def test_the_demos_metering_backs_off_a_stored_channel_that_is_clipped(
+        tmp_path, pass_shapes):
+    """Red stored at the rail: the first probe reads it clipped, and metering
+    retreats until the probe shows it under the rail -- the stand-in answers,
+    where it used to read the same clipped level every round."""
+    from rps7200.direct import EXPOSURE_TARGET, OVER_TARGET_TOLERANCE
+
+    pass_shapes({300: (40, 60)})
+    _negative_entry(tmp_path, (1.2, 0.5, 0.4),      # red at the rail
+                    light=38000.0)               # and the correction lifts it
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    image, meta = s.scan(resolution=300, infrared=False, auto_exposure=True,
+                         depth=16)
+    s.close()
+    record = meta["metering"]
+    assert record["rounds"][0]["clipped"][0] is True
+    assert record["scales"][0] < 1.0, "red was backed off"
+    assert len(record["rounds"]) <= 3
+    red = _levels_of(image)[0]
+    assert red <= EXPOSURE_TARGET + OVER_TARGET_TOLERANCE, red
+
+
+# --- the contact sheet's one exposure: meter "fixed" --------------------------
+
+
+def test_a_fixed_record_is_not_metered_but_is_metering_s_own_flow_for_blue(
+        tmp_path):
+    """`exposure_metered` is False for the sheet's decision, as the driver's
+    is (`exposure_was_metered`), and its blue is still taken as an RGB read
+    -- the record carries the RGBI headroom, as a metered one does -- so a
+    stored RGB picture scanned RGBI lands where the sheet's levels say."""
+    from rps7200.direct import blue_rgbi_headroom
+
+    headroom = blue_rgbi_headroom("negative")
+    fixed = {"method": "fixed", "infrared": True, "blue_gain": None,
+             "blue_headroom": headroom}
+    raw_f, _i, meta_f, *_ = _exposed_pass(
+        tmp_path / "fixed", 1.0, 3, True, metering=fixed)
+    raw_m, _i, meta_m, *_ = _exposed_pass(
+        tmp_path / "metered", 1.0, 3, True, metering=_metered_for(True, headroom))
+    assert meta_f["exposure_metered"] is False
+    assert meta_m["exposure_metered"] is True
+    assert np.array_equal(raw_f, raw_m), "the same picture"
+    assert meta_f["demo_fit"]["exposure"]["blue_rgbi_headroom"] == headroom
+    assert meta_f["metering"]["method"] == "fixed"
+    assert meta_f["metering"]["simulated"] is True
+
+
+def test_a_demo_roll_scanned_at_the_sheets_exposure_through_the_session(
+        tmp_path):
+    """The real session and the driver's own roll loop, with the demo where
+    the scanner stands: no metering probe, the exposure and blue's gain as
+    decided, and the decision in the roll's record and each frame's."""
+    from rps7200.direct import DirectScanner
+    from rps7200.session import Roll
+
+    decided = {"rule": "mid-grey", "overall": 0.0, "channels": [0, 0, 0],
+               "blue_gain": 10, "blue_gain_short": None,
+               "limited": ["", "", "floor"]}
+    scales = (1.5, 2.0, 3100 / 6506)
+    manifest = _through_the_session(tmp_path, Roll(
+        frames=2, start_at=1, resolution=300, infrared=False, meter="fixed",
+        exposure_scale=scales, exposure=decided, name="fixed"))
+    assert manifest["settings"]["meter"] == "fixed"
+    assert manifest["settings"]["exposure_scale"] == list(scales)
+    assert manifest["settings"]["exposure"] == decided
+    base = DirectScanner.BASE_EXPOSURE
+    for frame in manifest["frames"]:
+        assert frame["exposure"][:3] == [round(base[0] * 1.5),
+                                         round(base[1] * 2.0), 3100]
+        assert frame["gain"][2] == 10
+    entries = [r for r in library.entries(tmp_path / "lib")
+               if "prescan" not in r["tags"]]
+    assert len(entries) == 2
+    for record in entries:
+        assert record["scan"]["exposure_metered"] is False
+        assert record["metering"]["method"] == "fixed"
+        assert record["metering"]["decided"]["rule"] == "mid-grey"
+    probes = [r for r in library.entries(tmp_path / "lib")
+              if "probe" in r["tags"]]
+    assert probes == [], "a fixed roll meters nothing"
+
+
+# -- the look prescan: a framing pass at an exposure and a depth -------------
+
+
+def test_a_demo_prescan_takes_what_the_drivers_takes_and_defaults_alike():
+    """The stand-in stands where the driver stands: the same parameters, the
+    same defaults, so a call written for one reaches the other."""
+    from rps7200.direct import DirectScanner
+
+    real = inspect.signature(DirectScanner.prescan).parameters
+    demo = inspect.signature(DemoScanner.prescan).parameters
+    for name in ("exposure_scale", "depth", "metering"):
+        assert name in real and name in demo, name
+        assert real[name].default == demo[name].default, name
+
+
+def test_a_prescan_with_no_exposure_asked_is_the_stored_picture_as_it_was(
+        tmp_path):
+    """The default is what every walk takes: nothing about it moves where
+    no exposure is asked -- not the pixels, not the record."""
+    calibrated_entry(tmp_path, dpi=300)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    plain, _ = s.prescan(resolution=300)
+    plain_meta = dict(s.last_scan_meta)
+    again, _ = s.prescan(resolution=300, exposure_scale=1.0, depth=DEPTH_8)
+    again_meta = dict(s.last_scan_meta)
+    s.close()
+    assert plain.dtype == np.uint8 and np.array_equal(plain, again)
+    assert "metering" not in plain_meta
+    for key in ("duration_s", "started_utc", "host_load"):
+        plain_meta.pop(key, None)
+        again_meta.pop(key, None)
+    assert plain_meta == again_meta
+
+
+def test_a_look_prescan_is_exposed_by_what_it_is_sent_and_is_16_bit(tmp_path):
+    from rps7200.protocol import DEPTH_16
+
+    calibrated_entry(tmp_path, dpi=300)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    base, _ = s.prescan(resolution=300, exposure_scale=(1.0, 1.0, 1.0),
+                        depth=DEPTH_16)
+    record = {"method": "fixed", "scales": [1.5, 1.5, 1.5], "blue_gain": None,
+              "limited": ["", "", ""]}
+    brighter, _ = s.prescan(resolution=300, exposure_scale=(1.5, 1.5, 1.5),
+                            depth=DEPTH_16, metering=record)
+    meta = dict(s.last_scan_meta)
+    s.close()
+    assert base.dtype == np.uint16 and brighter.dtype == np.uint16
+    assert meta["depth"] == 16
+    assert meta["metering"]["simulated"] is True
+    assert meta["metering"]["scales"] == [1.5, 1.5, 1.5]
+    # the sensor is linear about its dark level: more exposure, more signal
+    assert brighter.mean() > base.mean() * 1.2
+    assert brighter.mean() < base.mean() * 1.8
+
+
+@pytest.mark.parametrize("infrared", [True, False])
+@pytest.mark.parametrize("sliders", [
+    {}, {"overall": 1.0}, {"overall": -1.0}, {"channels": (0.5, 0.25, 0.5)}])
+def test_the_sheets_prediction_and_the_look_agree_for_a_stored_rgbi_frame(
+        tmp_path, infrared, sliders):
+    """The demo feeds the sheet's walk prescan a stored RGBI entry's own RGB
+    planes, whose blue is already the RGBI blue -- ~5x a real RGB prescan's,
+    and bit for bit what is stored. The sheet decides its exposure from that
+    prescan and predicts the scan; the look is sent that exposure and
+    measures the picture. They have to say the same thing, however the demo
+    treats the stored blue: a look that took it as an RGB read (divided by the
+    headroom, as a metering probe does) found blue ~5x lower than predicted,
+    no clipping where 3-44% had been predicted (tour 2026-12-04).
+
+    Real-device behaviour is the sheet's -- an RGB prescan's blue times the
+    headroom is the RGBI scan's -- and is not touched: this only checks that
+    the stand-in's two answers agree, and that the scan it then sends comes
+    back where both said."""
+    from rps7200 import contact
+    from rps7200.direct import DirectScanner
+    from rps7200.protocol import DEPTH_16
+
+    # Raw reads under the reference, so the corrected picture holds below the
+    # rail at the base exposure, as a real one does.
+    calibrated_entry(tmp_path, lines=120, width=160, channels=4, dpi=300,
+                     high=22000)
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    film = "negative"
+    walk, _ = s.prescan(resolution=300, film=film)
+    stats = contact.frame_stats(walk)
+    default = contact.default_scales([stats], film, infrared)
+    exposure = contact.scan_scales(default, contact.Common(**sliders), film,
+                                   infrared)
+    verdict = contact.judge(stats, exposure)
+
+    look = contact.look_scales(exposure)
+    base = s.get_gain_offset()
+    scales, record = DirectScanner.fixed_exposure_record(
+        look.scales, {"blue_gain": look.blue_gain, "limited": ["", "", ""]},
+        film=film, infrared=False, base_exposure=base.exposure,
+        base_gain=base.gain)
+    seen, _ = s.prescan(resolution=300, film=film, exposure_scale=tuple(scales),
+                        depth=DEPTH_16, metering=record)
+    measured = contact.frame_stats(seen, look.taken)
+    for c in range(3):
+        if look.capped[c]:
+            continue                          # the look could not reach it
+        if verdict.clipped[c] > 0.01:
+            # past the rail the level says no more than that it got there:
+            # the look reaches it too, where blue came back at 0.15-0.36
+            # against a predicted rail.
+            assert measured.level(c, 1.0) >= 0.97, c
+        else:
+            assert measured.level(c, 1.0) == pytest.approx(
+                verdict.levels[c], rel=0.05, abs=0.02), c
+
+    # And the scan the sheet then commissions: the same exposure, as the
+    # roll sends it -- infrared as the roll scans it -- lands where the sheet
+    # said, so that what the sheet shows is what the operator is handed.
+    scan_scales, scan_record = DirectScanner.fixed_exposure_record(
+        exposure.scales, {"blue_gain": exposure.blue_gain,
+                          "limited": list(exposure.limited)},
+        film=film, infrared=infrared, base_exposure=base.exposure,
+        base_gain=base.gain)
+    image, _meta = s.scan(resolution=300, infrared=infrared, film=film,
+                          depth=DEPTH_16, exposure_scale=tuple(scan_scales),
+                          metering=scan_record, shading=True)
+    s.close()
+    taken = contact.frame_stats(np.asarray(image)[..., :3])
+    for c in range(3):
+        if exposure.limited[c] in ("timer", "cap"):
+            continue
+        if verdict.clipped[c] > 0.01:
+            assert taken.level(c, 1.0) >= 0.97, c
+        else:
+            assert taken.level(c, 1.0) == pytest.approx(
+                verdict.levels[c], rel=0.05, abs=0.02), c
+
+
+def _film_between_clear_margins(lines=120, width=160, margin=14, seed=5):
+    """A raw RGBI pass as an entry stores one: a dark film, a good part of
+    its blue read at the sensor's rail, between two clear margins read at the
+    rail in every channel.
+
+    The margins are what the correction cannot hold under full scale at the
+    columns it lifts, so it dims the whole pass to keep them there
+    (`headroom_scale`) -- and, outside the metering slice as they are, they
+    leave nothing in it to say so: the film's own blue, at the rail, lands
+    at three quarters of it.
+    """
+    rng = np.random.default_rng(seed)
+    image = np.empty((lines, width, 4), dtype=np.uint16)
+    for c in (0, 1, 3):
+        image[..., c] = rng.integers(1500, 6000, (lines, width))
+    image[..., 2] = np.minimum(rng.integers(3000, 80000, (lines, width)),
+                               65535)
+    image[:, :margin] = 65535
+    image[:, -margin:] = 65535
+    return image
+
+
+def _walk_and_look(tmp_path, infrared, sliders):
+    """The sheet's walk prescan and its look at the exposure the sheet
+    decided, for `_film_between_clear_margins`, read as the sheet reads them:
+    ``(exposure, look, walk stats, look stats, the look's picture, taken)``.
+    Each with the rail fractions and dimming the session hands the sheet
+    (`session.pass_rail`, from the pass's own raw, reference and mask)."""
+    from rps7200 import contact
+    from rps7200.direct import DirectScanner
+    from rps7200.protocol import DEPTH_16
+    from rps7200.session import pass_rail
+
+    calibrated_entry(tmp_path, dpi=300, image=_film_between_clear_margins())
+    s = DemoScanner(tmp_path, speed=1e9)
+    s.open()
+    film = "negative"
+    walk, _ = s.prescan(resolution=300, film=film)
+    walked = pass_rail(s.last_pixels_raw, s.capture_record(), s.last_scan_meta)
+    assert walked is not None and walked[0].shape == walk.shape[:2] + (3,)
+    stats = contact.frame_stats(walk, rail=walked[0], headroom_scale=walked[1])
+    default = contact.default_scales([stats], film, infrared)
+    exposure = contact.scan_scales(default, contact.Common(**sliders), film,
+                                   infrared)
+    look = contact.look_scales(exposure)
+    base = s.get_gain_offset()
+    scales, record = DirectScanner.fixed_exposure_record(
+        look.scales, {"blue_gain": look.blue_gain, "limited": ["", "", ""]},
+        film=film, infrared=False, base_exposure=base.exposure,
+        base_gain=base.gain)
+    seen, _ = s.prescan(resolution=300, film=film, exposure_scale=tuple(scales),
+                        depth=DEPTH_16, metering=record)
+    looked = pass_rail(s.last_pixels_raw, s.capture_record(), s.last_scan_meta)
+    s.close()
+    assert looked is not None
+    measured = contact.frame_stats(seen, look.taken, rail=looked[0],
+                                   headroom_scale=looked[1])
+    return exposure, look, stats, measured, seen, (walked[1], looked[1])
+
+
+@pytest.mark.parametrize("sliders", [{}, {"overall": 1.0}])
+def test_the_sheets_prediction_and_the_look_agree_on_clipping_for_a_source_that_clips(
+        tmp_path, sliders):
+    """What the test above could not catch: its source never reaches the rail
+    and has no clear margin, so the correction never dims it. Here a good part
+    of blue is read at the sensor's rail and the margins outside the metering
+    slice make the correction dim the whole pass to 0.75 -- so the film's rail
+    pixels sit at three quarters of the corrected picture, and the sheet, which
+    asked whether a pixel was past 0.999 *there*, found 0.5% of blue clipped
+    in the look where it was 57%, and called a frame "none over" that the
+    walk's prediction had called over (demo tour, 2026-12-04).
+
+    Judged on the rail fractions the walk's prediction and the look, which
+    measures it, say the same: over, with the same share of blue."""
+    from rps7200 import contact
+
+    exposure, look, walk, measured, seen, (walk_dim, look_dim) = _walk_and_look(
+        tmp_path, True, sliders)
+    assert walk_dim < 0.8 and look_dim < 0.8, "both passes are dimmed"
+    assert not any(look.capped)
+    assert measured.source_clipped[2] > 0.3, "a good part of blue is at the rail"
+    predicted, found = contact.judge(walk, exposure), contact.judge(measured,
+                                                                    exposure)
+    assert predicted.over and found.over
+    for c in range(3):
+        assert predicted.clipped[c] == pytest.approx(found.clipped[c], abs=0.03), c
+    # at the exposure it was taken at the look is its own measurement: what it
+    # holds at the rail is what clips, and its reason says no more than that
+    assert found.clipped[2] == pytest.approx(measured.source_clipped[2], abs=1e-9)
+    blue = next(r for r in found.reasons if "% of blue" in r)
+    assert "already at the rail where it was read)" in blue
+    assert "prescan again" not in blue
+    # while the walk's, at an exposure it was not read at, says where to look
+    assert any("prescan again to see" in r for r in predicted.reasons)
+    # the corrected picture's own 0.999 saw almost none of it, in the look and
+    # in the walk alike, where the rail fractions see what the sensor clipped
+    blind = contact.frame_stats(seen, look.taken)
+    assert blind.clipped(2, 1.0) < 0.02 < measured.clipped(2, 1.0) / 20
+
+
+def test_a_walk_prescan_at_the_rail_is_over_at_a_lower_exposure_until_a_look_clears_it(
+        tmp_path):
+    """Read at the sensor's rail, a sample says only that it was at least that
+    bright, so the sheet keeps it clipped at an exposure below the one it was
+    read at (Stefan's call, 2026-12-04) -- and says to prescan again, because
+    that is what shows what it was. Without infrared blue is scanned a good
+    way under the walk's exposure: the walk holds the frame over, and the look
+    at that exposure finds nothing at the rail."""
+    from rps7200 import contact
+
+    exposure, look, walk, measured, _seen, _dim = _walk_and_look(
+        tmp_path, False, {})
+    assert exposure.response[2] < 0.8, "blue is taken under the walk's"
+    predicted, found = contact.judge(walk, exposure), contact.judge(measured,
+                                                                    exposure)
+    assert predicted.over and walk.source_clipped[2] > 0.15
+    assert predicted.clipped[2] == pytest.approx(walk.source_clipped[2],
+                                                 abs=1e-12)
+    assert any("already at the rail where it was read: prescan again to see)"
+               in r for r in predicted.reasons)
+    assert not found.over and found.clipped[2] == 0.0

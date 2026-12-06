@@ -1443,6 +1443,19 @@ def window(tmp_path):
         root.destroy()
 
 
+@pytest.fixture
+def stored_with_raw(tmp_path):
+    """A stored pass with its raw bytes, reference and mask behind it, in the
+    folder the `window` fixture's stand-in draws its pictures from: so a test
+    that asks for it **before** ``window`` -- fixtures are made in the order
+    they are listed, and the stand-in reads its folder as the session opens --
+    has passes with a rail to judge clipping by, which one drawn from a
+    picture kept corrected has not."""
+    from test_demo import calibrated_entry
+
+    return calibrated_entry(tmp_path / "demo-library")[0]
+
+
 def test_the_window_says_when_its_settings_could_not_be_read(window, tmp_path):
     """They were moved aside and the window opened on its defaults with
     nothing on screen to say so."""
@@ -5588,9 +5601,12 @@ def test_a_fresh_walk_does_not_inherit_the_last_strips_decisions(window,
 
 
 def test_the_sheet_offers_only_options_a_roll_can_carry():
-    """Exposure and shading are session-wide rather than per-roll, so a copy
-    of them on the sheet would either do nothing to the roll or quietly change
-    the window's next single scan. Both are worse than not offering them."""
+    """A copy of the window's own controls on the sheet would either do
+    nothing to the roll or quietly change the window's next single scan; both
+    are worse than not offering them. A roll's exposure is decided on the
+    sheet alone -- "meter all frames the same" and its sliders, not an option
+    here -- and carried by `Roll.exposure_scale` and `Roll.exposure` under
+    `meter="fixed"`."""
     import dataclasses
 
     from rps7200.session import Roll
@@ -5602,6 +5618,11 @@ def test_the_sheet_offers_only_options_a_roll_can_carry():
     assert set(gui._ContactSheet.OPTIONS) == set(maps)
     for field in maps.values():
         assert field in carried, field
+    # The roll's exposure is its own field pair, and not one of the options:
+    # "fixed" is never what the sheet's meter box holds.
+    assert {"exposure_scale", "exposure"} <= carried
+    assert "exposure" not in gui._ContactSheet.OPTIONS
+    assert "fixed" not in gui.METER_MODES
     # Nor one that acts on no frame: every frame ticked is held to its
     # position, and a held frame is never aimed (GUI2-10).
     assert "correct" not in gui._ContactSheet.OPTIONS
@@ -15991,3 +16012,1056 @@ def test_a_blank_place_comes_off_the_rolls_total(window):
             meta={}, number=number, registration={})))
     assert app._roll_frames_done == 3 and app._roll_frames_total == 3
     assert "3/3" in app.v_roll_eta.get()
+
+
+# --- "meter all frames the same": one exposure for the whole roll -----------
+
+
+def _common_sheet(window, tmp_path, monkeypatch, count=5, **cells):
+    """A walked strip's sheet through the window's own `open_roll`, its
+    dialogs answered; the frames of `_walked_folder`."""
+    app, root = window
+    monkeypatch.setattr(gui.messagebox, "showinfo", lambda *a, **k: None)
+    monkeypatch.setattr(gui.messagebox, "showerror", lambda *a, **k: None)
+    folder = _walked_folder(tmp_path, count=count)
+    app.open_roll(folder)
+    return app, root, app.sheet, folder
+
+
+def _pump(root, ms=120):
+    """Let Tk's timers run for ``ms``."""
+    import tkinter
+
+    flag = tkinter.BooleanVar(root)
+    root.after(ms, lambda: flag.set(True))
+    root.wait_variable(flag)
+
+
+def _drawn(sheet, monkeypatch):
+    """What each cell is drawn as from here on: ``{number: uint8 array}`` as
+    it goes to the screen, and how many times `_render` was asked."""
+    shown, calls = {}, []
+    real_ppm, real_render = gui.preview.to_ppm, sheet._render
+    now = {}
+
+    def spy(arr):
+        shown[now["n"]] = arr.copy()
+        return real_ppm(arr)
+
+    def render(result):
+        now["n"] = result.number
+        calls.append(result.number)
+        return real_render(result)
+
+    monkeypatch.setattr(gui.preview, "to_ppm", spy)
+    monkeypatch.setattr(sheet, "_render", render)
+    return shown, calls
+
+
+def test_the_switch_off_draws_every_cell_as_it_always_did(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch)
+    assert sheet.common_on is False
+    shown, _calls = _drawn(sheet, monkeypatch)
+    sheet.redraw_now()
+    for result in sheet.frames:
+        cuts = (gui.preview.channel_levels(result.levels, "RGB")
+                if result.levels is not None else None)
+        expected = gui.preview.render(
+            sheet._cell_pixels(result), "RGB", app.v_invert.get(), cuts=cuts)
+        expected = gui.paint_edges(expected, sheet.edges.get(result.number),
+                                   result.rotation, result.flipped)
+        assert np.array_equal(shown[result.number], expected), result.number
+    # and a switch turned on and off again is back to exactly that
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    sheet.redraw_now()
+    for result in sheet.frames:
+        assert shown[result.number].shape[2] == 3
+    assert sheet.verdicts is not None
+    assert all("clips" not in sheet._captions[n].cget("text")
+               for n in sheet._captions)
+
+
+def test_the_switch_on_draws_the_print_and_not_the_per_frame_stretch(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch)
+    shown, _calls = _drawn(sheet, monkeypatch)
+    sheet.redraw_now()
+    off = {n: a.copy() for n, a in shown.items()}
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    assert sheet.common_on and sheet.exposure is not None
+    assert str(sheet.c_meter["state"]) == "disabled"
+    assert "not metered" in sheet.l_meter.cget("text")
+    assert any(not np.array_equal(shown[n], off[n]) for n in off)
+    # the main window's invert is not what decides it: the print of a
+    # negative is inverted by `contact`, whatever the toggle says
+    before = {n: a.copy() for n, a in shown.items()}
+    app.v_invert.set(not app.v_invert.get())
+    sheet.redraw_now()
+    assert all(np.array_equal(shown[n], before[n]) for n in before)
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    assert str(sheet.c_meter["state"]) == "readonly"
+    assert sheet.l_meter.cget("text") == ""
+
+
+def test_a_slider_move_shifts_every_frame_by_the_same_amount(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
+    sheet.apply_common({"on": True, "rule": "median"})
+    shown, _calls = _drawn(sheet, monkeypatch)
+    sheet.redraw_now()
+    unmarked = {n for n, v in sheet.verdicts.items() if not v.marked}
+    assert len(unmarked) >= 3
+    before = {n: shown[n].astype(int) for n in unmarked}
+    cuts_before = sheet._cuts.copy()
+    sheet.v_stops["overall"].set(0.5)
+    sheet._slider_moved()
+    sheet.redraw_now()
+    # the cuts are frozen at the default: they did not move with the slider
+    assert np.array_equal(sheet._cuts, cuts_before)
+    still = [n for n in unmarked if not sheet.verdicts[n].marked]
+    assert len(still) >= 3
+    steps = []
+    for n in still:
+        delta = shown[n].astype(int) - before[n]
+        inside = ((before[n] > 8) & (before[n] < 247)
+                  & (shown[n] > 8) & (shown[n] < 247))
+        assert inside.sum() > 1000
+        steps.append(float(np.median(delta[inside])))
+    assert min(steps) != 0
+    assert max(steps) - min(steps) <= 1.0, steps
+
+
+def test_sliders_draw_every_cell_once_however_many_moves_come(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": True})
+    _shown, calls = _drawn(sheet, monkeypatch)
+    for value in (0.1, 0.2, 0.3, 0.4, 0.5):
+        sheet.v_stops["overall"].set(value)
+        sheet._slider_moved()
+    assert calls == [], "nothing is drawn until the moves stop"
+    assert sheet._redraw_job is not None
+    _pump(root)
+    assert sorted(calls) == sorted(r.number for r in sheet.frames)
+    # snapped to twelfths of a stop, and double-click puts it back
+    assert sheet.common.overall == pytest.approx(round(0.5 * 12) / 12)
+    sheet.v_stops["red"].set(0.27)
+    sheet._slider_moved()
+    assert sheet.common.channels[0] == pytest.approx(0.25)
+    assert sheet.l_stops["red"].get() == "+0.25"
+    sheet._slider_reset("red")
+    assert sheet.common.channels[0] == 0.0
+    sheet.redraw_now()
+
+
+def test_a_slider_never_reads_a_prescan_again_but_a_turn_makes_its_base_again(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=3)
+    sheet.apply_common({"on": True})
+    made = []
+    real = gui.contact.to_base
+    monkeypatch.setattr(gui.contact, "to_base",
+                        lambda *a, **k: made.append(1) or real(*a, **k))
+    reads = []
+    real_stats = gui.contact.frame_stats
+    monkeypatch.setattr(gui.contact, "frame_stats",
+                        lambda *a, **k: reads.append(1) or real_stats(*a, **k))
+    sheet.v_stops["overall"].set(1.0)
+    sheet._slider_moved()
+    sheet.redraw_now()
+    assert made == [] and reads == []
+    sheet._rotate(2, 90)
+    assert len(made) == 1, "only the turned frame's picture is made again"
+    assert reads == []
+    assert sheet._bases[2][0][1] == 90
+
+
+def test_the_rule_changes_the_default_and_the_film_the_sliders_direction(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
+    sheet.v_options["ir"].set(False)
+    sheet.apply_common({"on": True, "rule": "median", "overall": 1.0})
+    median = list(sheet._default)
+    sheet.v_rule.set("none clip")
+    sheet._rule_changed()
+    sheet.redraw_now()
+    assert sheet._default != median
+    sheet.v_rule.set("median")
+    sheet._rule_changed()
+    sheet.redraw_now()
+    assert sheet.exposure.film == "negative"
+    neg = [w / d for w, d in zip(sheet.exposure.wanted, sheet._default)]
+    assert neg == pytest.approx([0.5, 0.5, 0.5])
+    sheet.v_options["film"].set("positive")
+    sheet._changed()
+    assert sheet._redraw_job is not None, "a film change draws the cells again"
+    sheet.redraw_now()
+    assert sheet.exposure.film == "positive"
+    pos = [w / d for w, d in zip(sheet.exposure.wanted, sheet._default)]
+    assert pos == pytest.approx([2.0, 2.0, 2.0])
+    assert "more exposure" in sheet.l_hint.cget("text")
+
+
+def test_a_frame_the_exposure_spoils_is_marked_in_red_and_in_words(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
+    sheet.v_options["ir"].set(False)
+    # a negative: a stop and a half darker print is that much more light
+    sheet.apply_common({"on": True, "overall": -3.0})
+    shown, _calls = _drawn(sheet, monkeypatch)
+    sheet.redraw_now()
+    over = [n for n, v in sheet.verdicts.items() if v.over]
+    clear = [n for n, v in sheet.verdicts.items() if not v.marked]
+    assert over, "three stops more light at the rail somewhere"
+    mark = np.array(gui.contact.MARK_RGB, dtype=np.uint8)
+    for n in over:
+        assert (shown[n] == mark).all(axis=2).any()
+        assert "clips" in sheet._captions[n].cget("text")
+    assert "over" in sheet.v_count.get()
+    sheet.apply_common({"on": True, "overall": 0.0})
+    shown, _calls = _drawn(sheet, monkeypatch)
+    sheet.redraw_now()
+    clear = [n for n, v in sheet.verdicts.items() if not v.marked]
+    assert clear
+    for n in clear:
+        assert not (shown[n] == mark).all(axis=2).any()
+        text = sheet._captions[n].cget("text")
+        assert "clips" not in text and "thin" not in text
+    sheet.apply_common({"on": False})
+    assert all("clips" not in sheet._captions[n].cget("text")
+               for n in sheet._captions)
+
+
+def test_the_marks_are_in_the_captions_words():
+    said, colour = gui.marked_caption("in place", "CHOSEN",
+                                      ("clips: 3.1% of blue",))
+    assert said == "in place\nclips: 3.1% of blue" and colour == "MARKED"
+    assert gui.marked_caption("scanned", "DONE", ("thin: red peaks at 0.31",)
+                              )[1] == "DONE"
+    assert gui.marked_caption("x", "GREY", ()) == ("x", "GREY")
+
+    class V:
+        def __init__(self, over, under):
+            self.over, self.under = over, under
+
+    assert gui.marks_said([V(True, False), V(True, True), V(False, True),
+                           V(False, False)]) == "2 over, 1 thin"
+    assert gui.marks_said([V(False, False)]) == "none over or thin"
+
+
+def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
+        window, tmp_path, monkeypatch):
+    """The tour of 2026-12-04: with "meter all frames the same" on, the sheet
+    asked 1276x758 in a 980x720 window and the footer -- All, None, Reset
+    positions, Close, "Scan chosen frames" -- was clipped off, and with it off
+    the count's one long line asked 1215 px and clipped the last button. The
+    footer is packed from the bottom, ahead of the body; the count is wrapped;
+    the window grows to what is asked, as far as the screen."""
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
+    top = sheet.top
+    top.deiconify()                      # the window behind it is withdrawn
+
+    def reachable(label):
+        root.update()
+        width, height = top.winfo_width(), top.winfo_height()
+        assert top.winfo_reqwidth() <= width, (
+            f"{label}: asks {top.winfo_reqwidth()} px in a {width} one")
+        # Height: the window manager may hold the window a little under what
+        # is asked (the menu bar and the dock), and the body is what gives
+        # way -- the footer's buttons below are what must not.
+        assert top.winfo_reqheight() <= height + 12, (
+            f"{label}: asks {top.winfo_reqheight()} px in a {height} one")
+        assert sheet.canvas.winfo_height() >= 150, (
+            f"{label}: the frames are shown through a slit")
+        buttons = [w for w in sheet.foot.winfo_children()[1].winfo_children()
+                   if w.winfo_class() == "TButton"]
+        assert [b.cget("text") for b in buttons] == [
+            "All", "None", "Reset positions", "Close", "Scan chosen frames"]
+        for button in buttons:
+            where = (button.cget("text"), label)
+            assert button.winfo_ismapped(), where
+            left = button.winfo_rootx() - top.winfo_rootx()
+            above = button.winfo_rooty() - top.winfo_rooty()
+            assert 0 <= left and left + button.winfo_width() <= width, where
+            assert 0 <= above and above + button.winfo_height() <= height, where
+        # the options sit above the footer, never beneath it
+        options = sheet.l_options.master
+        assert (options.winfo_rooty() + options.winfo_height()
+                <= sheet.foot.winfo_rooty()), label
+
+    assert sheet.common_on is False
+    reachable("off")
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    reachable("on")
+    # the longest count the sheet says: every hold's moves beside the marks
+    sheet.v_count.set("6 of 6 chosen \u00b7 about 20m 33s, up to 5m 42s more "
+                      "if every hold takes its 3 moves \u00b7 6 over, 6 thin")
+    reachable("on, the longest count")
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    reachable("off again")
+    sheet.top.destroy()
+
+
+def test_one_frame_and_no_frame_to_decide_from_do_not_break_the_sheet(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=1)
+    sheet.apply_common({"on": True, "rule": "mean"})
+    assert sheet.exposure is not None and len(sheet.verdicts) == 1
+    sheet.apply_common({"on": True, "rule": "none clip", "overall": 1.0})
+    sheet.top.destroy()
+    # every place blank: nothing to decide from, said, and drawn as before
+    results = _walked(tmp_path / "again", count=3) if (
+        tmp_path / "again").mkdir() is None else []
+    for result in results:
+        result.registration = {"blank": True}
+    app.survey = list(results)
+    blank = gui._ContactSheet(app, results, common={"on": True})
+    assert blank.exposure is None and blank.exposure_error
+    assert "No exposure" in blank.l_exposure.cget("text")
+    assert blank.commission() == {"scales": None, "decision": None,
+                                  "said": blank.commission()["said"]}
+    blank.redraw_now()
+    blank.top.destroy()
+
+
+def test_a_roll_commissioned_with_the_switch_on_is_fixed_and_says_so(
+        window, tmp_path, monkeypatch):
+    from rps7200 import contact
+    from rps7200.session import read_approved_exposure
+
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    sheet.v_options["ir"].set(True)
+    sheet.apply_common({"on": True, "rule": "mean", "overall": 0.5,
+                        "channels": [0.25, 0.0, -0.5]})
+    jobs, asked = [], []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    monkeypatch.setattr(gui.messagebox, "askokcancel",
+                        lambda title, text, **k: asked.append(text) or True)
+    app.calibrated = True
+    expected = contact.scan_scales(
+        sheet._default, contact.Common("mean", 0.5, (0.25, 0.0, -0.5)),
+        "negative", True)
+    sheet._scan()
+    roll, = jobs
+    assert roll.meter == "fixed"
+    assert roll.exposure_scale == pytest.approx(expected.scales[:3])
+    assert roll.exposure["rule"] == "mean" and roll.exposure["overall"] == 0.5
+    assert roll.exposure["channels"] == [0.25, 0.0, -0.5]
+    assert roll.exposure["blue_gain"] == expected.blue_gain
+    assert roll.exposure["limited"] == list(expected.limited)
+    assert "not metered" in asked[0] and "counts" in asked[0]
+    # nothing the sheet stores or the window shows ever says "fixed"
+    assert sheet.scan_options()["meter"] in gui.METER_MODES
+    assert app.v_meter.get() in gui.METER_MODES
+    written, = list(tmp_path.rglob("approved.json"))
+    block = read_approved_exposure(written)
+    assert block["meter"] == "fixed" and block["rule"] == "mean"
+    assert block["film"] == "negative" and block["infrared"] is True
+    assert block["scales"] == pytest.approx(list(expected.scales[:3]))
+    assert block["channels"] == [0.25, 0.0, -0.5]
+    assert block["blue_gain"] == expected.blue_gain
+
+
+def test_the_common_exposure_says_it_is_beta_beside_its_switch_and_in_its_panel(
+        window, tmp_path, monkeypatch):
+    """Stefan's call, 2026-12-05: the whole feature is beta, and the window
+    says so -- beside the switch whether it is on or off, and in the panel
+    it opens, with what is known to be rough."""
+    from rps7200 import contact
+
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    assert sheet.common_on is False
+    assert sheet.l_badge.cget("text") == contact.BETA_BADGE == "BETA"
+    assert sheet.l_badge.winfo_manager() == "pack"
+    assert not sheet.p_common.winfo_manager()        # the panel is not open
+    sheet.v_common.set(True)
+    sheet._common_toggled()
+    assert sheet.p_common.winfo_manager() == "pack"
+    assert sheet.l_beta.cget("text") == contact.BETA_NOTE
+    assert sheet.l_beta.winfo_manager() == "pack"
+    assert sheet.l_badge.winfo_manager() == "pack"   # still there with it on
+    # What the note has to say, whatever its wording becomes: that it is
+    # beta, how little it was tried, and the two things known to be rough.
+    for words in ("Beta", "one colour-negative strip", "Blue is predicted",
+                  "different part of a frame"):
+        assert words in contact.BETA_NOTE, words
+    sheet.v_common.set(False)
+    sheet._common_toggled()
+    assert not sheet.p_common.winfo_manager()
+    assert sheet.l_badge.winfo_manager() == "pack"
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_roll_is_asked_and_logged_as_beta_only_where_it_is_at_the_sheets_exposure(
+        window, tmp_path, monkeypatch, on):
+    from rps7200 import contact
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": on, "rule": "mean"})
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 4))
+    sheet._scan()
+    job, = jobs
+    assert (job.meter == "fixed") is on
+    question, = asked
+    logged = app.log.get("1.0", "end")
+    assert (contact.BETA_ROLL in question) is on
+    assert (contact.BETA_ROLL in logged) is on
+    if not on:
+        # A roll metered as the window says is not marked: nothing about it
+        # is beta.
+        assert "Beta" not in question and "Beta" not in logged
+        assert gui.exposure_note(None) == ""
+
+
+def test_a_roll_at_the_sheets_exposure_is_not_logged_as_beta_when_the_question_is_refused(
+        window, tmp_path, monkeypatch):
+    """The log says what was run: a Cancel runs nothing."""
+    from rps7200 import contact
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    monkeypatch.setattr(gui.messagebox, "askokcancel",
+                        lambda title, text, **k: asked.append(text) or False)
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 4))
+    sheet._scan()
+    assert jobs == [] and contact.BETA_ROLL in asked[0]
+    assert contact.BETA_ROLL not in app.log.get("1.0", "end")
+
+
+def test_a_commission_that_is_not_fixed_takes_the_old_block_out_and_a_merge_keeps_it(
+        window, tmp_path, monkeypatch):
+    from rps7200.session import read_approved_exposure
+
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **k: True)
+    app.calibrated = True
+    sheet.apply_common({"on": True})
+    sheet.ticks[1].set(True)
+    for n in (2, 3, 4, 5):
+        sheet.ticks[n].set(False)
+    sheet._scan()
+    written, = list(tmp_path.rglob("approved.json"))
+    assert read_approved_exposure(written)["meter"] == "fixed"
+    # a second fixed commission of other frames: the frames merge, the block stays
+    app.open_roll(written.parent)
+    sheet = app.sheet
+    sheet.v_common.set(True)
+    for n, tick in sheet.ticks.items():
+        tick.set(n == 2)
+    sheet._scan()
+    frames = [f["number"] for f in json.loads(
+        written.read_text(encoding="utf-8"))["frames"]]
+    assert frames == [1, 2]
+    assert read_approved_exposure(written)["meter"] == "fixed"
+    # one that is not fixed: the block described other frames, and goes
+    app.open_roll(written.parent)
+    sheet = app.sheet
+    sheet.apply_common({"on": False})
+    for n, tick in sheet.ticks.items():
+        tick.set(n == 3)
+    sheet._scan()
+    data = json.loads(written.read_text(encoding="utf-8"))
+    assert "exposure" not in data and [f["number"] for f in data["frames"]] == [1, 2, 3]
+    assert read_approved_exposure(written) is None
+    assert jobs[-1].meter in gui.METER_MODES and jobs[-1].exposure_scale is None
+
+
+def test_the_common_exposure_goes_through_the_settings_file_and_garbage_is_dropped():
+    state = {"common": {"on": True, "rule": "none clip", "overall": 1.25,
+                        "channels": [0.5, -0.25, 1.0]}}
+    again = json.loads(json.dumps(state))
+    assert gui.ScannerGui._clean_sheet_state(again)["common"] == state["common"]
+    assert "common" not in gui.ScannerGui._clean_sheet_state({})
+    assert "common" not in gui.ScannerGui._clean_sheet_state({"common": 7})
+    cleaned = gui.ScannerGui._clean_sheet_state({"common": {
+        "on": "yes", "rule": "bogus", "overall": float("nan"),
+        "channels": [1, 2]}})["common"]
+    assert cleaned == {"on": False, "rule": "median", "overall": 0.0,
+                       "channels": [0.0, 0.0, 0.0]}
+    clamped = gui.ScannerGui._clean_sheet_state({"common": {
+        "on": True, "overall": 99, "channels": [9, -9, float("inf")]}})["common"]
+    assert clamped["overall"] == 3.0
+    assert clamped["channels"] == [1.5, -1.5, 0.0]
+    # the stored meter is never the roll's "fixed"
+    assert "meter" not in gui.ScannerGui._clean_sheet_state(
+        {"options": {"meter": "fixed", "dpi": "600"}})["options"]
+
+
+def test_the_sheet_comes_back_with_its_switch_as_it_was_left(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": True, "rule": "mean", "overall": 1.0,
+                        "channels": [0.0, 0.5, 0.0]})
+    sheet._dismiss()
+    app.open_roll(folder)
+    again = app.sheet
+    assert again.common_on and again.v_common.get()
+    assert again.common == gui.contact.Common("mean", 1.0, (0.0, 0.5, 0.0))
+    assert again.v_stops["overall"].get() == 1.0
+    assert again.p_common.winfo_manager() == "pack"
+    assert again.scan_options()["meter"] in gui.METER_MODES
+
+
+def test_a_reopened_roll_starts_from_its_approved_exposure_and_never_sets_fixed(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, folder = _common_sheet(window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": True, "rule": "mean", "overall": 1.0})
+    monkeypatch.setattr(app.session, "submit", lambda job: None)
+    monkeypatch.setattr(gui.messagebox, "askokcancel", lambda *a, **k: True)
+    app.calibrated = True
+    sheet._scan()
+    written, = list(tmp_path.rglob("approved.json"))
+    data = json.loads(written.read_text(encoding="utf-8"))
+    data["exposure"].update(rule="none clip", overall=-0.5,
+                            channels=[0.25, 0.0, 0.0])
+    written.write_text(json.dumps(data), encoding="utf-8")
+    # what the roll's own settings said, with "fixed" among them
+    survey = written.parent / "survey.json"
+    walk = json.loads(survey.read_text(encoding="utf-8"))
+    walk["settings"].update(meter="fixed", exposure_scale=[1.0, 2.0, 3.0],
+                            exposure={"rule": "median", "overall": 2.0,
+                                      "channels": [0.0, 0.0, 0.0]})
+    survey.write_text(json.dumps(walk), encoding="utf-8")
+    app.v_meter.set(gui.METER_MODES[0])
+    app.open_roll(written.parent)
+    again = app.sheet
+    assert app.v_meter.get() == gui.METER_MODES[0], "no 'fixed' in the box"
+    assert again.common_on
+    assert again.common == gui.contact.Common("none clip", -0.5, (0.25, 0.0, 0.0))
+    # no approved block: the roll's settings put it back
+    del data["exposure"]
+    written.write_text(json.dumps(data), encoding="utf-8")
+    app._close_sheet()
+    app.sheet_state = {}
+    app.remembered.pop("sheet", None)
+    app.open_roll(written.parent)
+    assert app.sheet.common == gui.contact.Common("median", 2.0, (0.0, 0.0, 0.0))
+    assert app.v_meter.get() in gui.METER_MODES
+
+
+def test_a_fixed_meter_is_not_restored_into_the_windows_box():
+    assert "meter" not in gui.restorable({"meter": "fixed", "resolution": 600})
+    assert gui.restorable({"meter": gui.METER_MODES[1]})["meter"] == gui.METER_MODES[1]
+    assert gui.common_from_settings({"meter": "fixed", "exposure": {
+        "rule": "mean", "overall": 1, "channels": [0, 0, 0]}})["on"] is True
+    assert gui.common_from_settings({"meter": "each"}) == {}
+    assert gui.common_from_decision({"scales": [1, 2, 3]}) == {}
+    assert "meter all frames the same" in gui.settings_to_set(
+        {"meter": "fixed"}, {"meter": "each"})[0]
+
+
+# -- the look: the strip taken again at the sheet's exposure -----------------
+#
+# `Look` is the session's job; what the window adds is the button, its one
+# question, the routing of its pictures to the sheet alone, and the sheet
+# judging and drawing a frame from its look. The session's own side -- what a
+# look sends, files and refuses -- is `tests/test_look.py`.
+
+
+WALK_ID = "walk-0001"
+
+
+def _look_sheet(window, tmp_path, monkeypatch, count=4, walk_id=WALK_ID,
+                inside=True, capture=True):
+    """A walked strip's sheet with the switch on, the walk in the window's
+    rolls folder with an id (``walk_id`` None: one from before ids; ``inside``
+    False: a folder the window's rolls do not hold), every dialog recorded:
+    ``(app, root, sheet, folder, said, asked, jobs)`` -- what showinfo and
+    showerror said, what the question asked, and the jobs handed over."""
+    app, root = window
+    said, asked, jobs = [], [], []
+    monkeypatch.setattr(gui.messagebox, "showinfo",
+                        lambda title, text, **k: said.append(text))
+    monkeypatch.setattr(gui.messagebox, "showerror",
+                        lambda title, text, **k: said.append(text))
+    monkeypatch.setattr(gui.messagebox, "askokcancel",
+                        lambda title, text, **k: asked.append(text) or True)
+    if capture:
+        monkeypatch.setattr(app.session, "submit", jobs.append)
+    rolls = Path(app.session.rolls)
+    rolls.mkdir(parents=True, exist_ok=True)
+    folder = _walked_folder(rolls if inside else tmp_path, count=count)
+    if walk_id is not None:
+        survey = folder / "survey.json"
+        walk = json.loads(survey.read_text(encoding="utf-8"))
+        walk["walk_id"] = walk_id
+        survey.write_text(json.dumps(walk), encoding="utf-8")
+    app.open_roll(folder)
+    app.calibrated = True
+    sheet = app.sheet
+    sheet.apply_common({"on": True, "rule": "mean"})
+    sheet.redraw_now()
+    said.clear()                            # what opening the roll said
+    asked.clear()
+    return app, root, sheet, folder, said, asked, jobs
+
+
+def _until_idle(app, root, timeout=90.0):
+    """Let the window's pump run until the session holds no job."""
+    deadline = time.monotonic() + timeout
+    _pump(root, 100)
+    while time.monotonic() < deadline and (
+            app.session.outstanding() or app.busy):
+        _pump(root, 50)
+    _pump(root, 300)
+
+
+def _look_result(sheet, number, *, factor=2.0, walk_id=WALK_ID, image=None,
+                 seq=None):
+    """A look prescan as the session delivers it (kind ``"look"``): the walk's
+    own picture at 16 bits and ``factor`` times the exposure, unless
+    ``image`` is given."""
+    from rps7200.session import Result
+
+    walked = next(r for r in sheet.frames if r.number == number)
+    factors = (tuple(factor) if isinstance(factor, (tuple, list))
+               else (float(factor),) * 3)
+    if image is None:
+        image = np.clip(walked.image.astype(np.float64) * 257 * np.array(factors),
+                        0, 65535).astype(np.uint16)
+    return Result(
+        seq=seq or 100 + number, kind="look", label=f"frame {number} look",
+        image=image, number=number,
+        meta={"look": {"walk_id": walk_id, "exposure_scale": list(factors),
+                       "taken_scales": list(factors)}})
+
+
+def _arrive(app, result):
+    from rps7200.session import Event
+
+    app._handle(Event(kind="result", result=result))
+
+
+def test_the_look_button_is_offered_where_an_exposure_is_decided_and_says_what_it_holds(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    assert sheet.b_look.cget("text") == "Prescan again at this exposure"
+    assert str(sheet.b_look.cget("state")) == "normal"
+    assert "predicted from the walk's 8-bit prescans" in sheet.l_looks.cget("text")
+    sheet.top.destroy()
+    # every place blank: no exposure to look at, and the button says so by
+    # being off rather than by being pressed into a refusal
+    results = _walked(tmp_path / "blank", count=2) if (
+        tmp_path / "blank").mkdir() is None else []
+    for result in results:
+        result.registration = {"blank": True}
+    app.survey = list(results)
+    blank = gui._ContactSheet(app, results, common={"on": True})
+    assert blank.exposure is None
+    assert str(blank.b_look.cget("state")) == "disabled"
+    blank.top.destroy()
+
+
+def test_a_look_asked_for_is_one_question_and_hands_over_what_the_sheet_decided(
+        window, tmp_path, monkeypatch):
+    from rps7200 import contact
+    from rps7200.session import Look
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    sheet.v_options["ir"].set(True)
+    sheet.apply_common({"on": True, "rule": "mean", "overall": 0.5,
+                        "channels": [0.25, 0.0, -0.5]})
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 4))
+    sheet._look()
+    assert said == []
+    ask, = asked
+    for words in ("2, 4", "16-bit", "Roughly", "Positions stay the "
+                  "first walk's", "nothing is written in the strip's folder",
+                  "film must be in the transport", contact.BETA_LOOK):
+        assert words in ask, words
+    # Beta (Stefan's call, 2026-12-05): said in the log of a look that was
+    # handed over, as it is in the question.
+    assert contact.BETA_LOOK in app.log.get("1.0", "end")
+    job, = jobs
+    assert isinstance(job, Look)
+    assert job.out == str(folder) and job.numbers == (2, 4)
+    assert job.walk_id == WALK_ID and job.prescan_resolution == 300
+    expected = contact.look_scales(sheet.exposure)
+    assert job.exposure_scale == pytest.approx(expected.scales)
+    assert job.exposure["blue_gain"] == expected.blue_gain
+    assert job.exposure["rule"] == "mean" and job.exposure["overall"] == 0.5
+    assert job.exposure["channels"] == [0.25, 0.0, -0.5]
+    assert job.film == "negative" and job.infrared is True
+    assert app._look_running is True
+    assert gui.stop_label(job) == "Stop after this frame"
+
+
+@pytest.mark.parametrize("how", [
+    "no frame ticked", "switch off", "scanner busy", "walk from before ids",
+    "outside the rolls", "walk written over", "blank place only",
+    "past the strip's end",
+])
+def test_a_look_that_cannot_be_taken_says_so_before_anything_moves(
+        window, tmp_path, monkeypatch, how):
+    ids = WALK_ID if how != "walk from before ids" else None
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch, walk_id=ids,
+        inside=how != "outside the rolls")
+    for n, tick in sheet.ticks.items():
+        tick.set(n == 2)
+    if how == "no frame ticked":
+        for tick in sheet.ticks.values():
+            tick.set(False)
+    elif how == "switch off":
+        sheet.apply_common({"on": False})
+    elif how == "scanner busy":
+        monkeypatch.setattr(app, "_working", lambda: True)
+    elif how == "walk written over":
+        survey = folder / "survey.json"
+        walk = json.loads(survey.read_text(encoding="utf-8"))
+        walk["walk_id"] = "another-walk"
+        survey.write_text(json.dumps(walk), encoding="utf-8")
+    elif how == "blank place only":
+        next(r for r in sheet.frames if r.number == 2).registration = {
+            "blank": True}
+    elif how == "past the strip's end":
+        # the window's own module, which is not this file's copy of it
+        monkeypatch.setitem(
+            type(app).on_look_chosen.__globals__, "place_of",
+            lambda *a, **k: types.SimpleNamespace(
+                strip=1, past_its_end=lambda n: True, ends_at=1, first=1))
+    sheet._look()
+    assert asked == [] and jobs == [], how
+    assert len(said) == 1 and said[0], how
+    assert app._look_running is False
+
+
+def test_a_look_arrives_at_the_sheet_and_nowhere_else(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    survey, results = list(app.survey), list(app.results)
+    seen = {}
+    for name in ("_add_result", "_into_survey", "_aim_click"):
+        if hasattr(app, name):
+            monkeypatch.setattr(app, name, lambda *a, _n=name, **k: seen.update(
+                {_n: True}))
+    progress = app.edge_watch.progress()
+    _arrive(app, _look_result(sheet, 2))
+    assert sheet.looks[2].number == 2
+    assert tuple(sheet.looks[2].taken) == (2.0, 2.0, 2.0)
+    assert seen == {}, "a look is no result the window shows or walks"
+    assert app.survey == survey and app.results == results
+    assert app._job_results == []
+    after = app.edge_watch.progress()
+    assert (after.total, after.done, after.generation) == (
+        progress.total, progress.done, progress.generation)
+    assert app._aim_from is None
+    assert "looks" in sheet.l_looks.cget("text") or "taken again" in (
+        sheet.l_looks.cget("text"))
+
+
+def test_another_walks_look_is_not_used(window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    _arrive(app, _look_result(sheet, 2, walk_id="not-this-walk"))
+    assert sheet.looks == {} and app._looks == {}
+    assert "does not show" in app.log.get("1.0", "end")
+    # nor one that does not say what it was taken at
+    result = _look_result(sheet, 3)
+    result.meta["look"].pop("taken_scales")
+    _arrive(app, result)
+    assert sheet.looks == {}
+    assert "does not say what it was taken at" in app.log.get("1.0", "end")
+
+
+def test_a_frame_is_judged_on_its_look_and_the_default_stays_the_walks(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    default, cuts = list(sheet._default), sheet._cuts.copy()
+    before = dict(sheet.verdicts)
+    assert not any(v.over for v in before.values())
+    shown, _calls = _drawn(sheet, monkeypatch)
+    # what the scan would hold at the rail: the walk's 8-bit prescan said
+    # nothing of it
+    saturated = np.full(sheet.frames[0].image.shape, 65535, np.uint16)
+    _arrive(app, _look_result(sheet, 2, image=saturated, factor=1.0))
+    sheet.redraw_now()
+    assert sheet.verdicts[2].over and "clips" in sheet._captions[2].cget("text")
+    assert 2 in sheet.verdicts and (
+        sheet.verdicts[2].clipped != before[2].clipped)
+    for n in (1, 3, 4):
+        assert sheet.verdicts[n] == before[n], "a frame with no look is as it was"
+    # neither the default exposure nor the display cuts moved
+    assert sheet._default == default
+    assert np.array_equal(sheet._cuts, cuts)
+    assert sheet.exposure.scales == pytest.approx(
+        gui.contact.scan_scales(default, sheet.common, "negative",
+                                sheet._infrared()).scales)
+    # the picture is drawn from the look: base fractions of its own pixels
+    mark = np.array(gui.contact.MARK_RGB, dtype=np.uint8)
+    assert (shown[2] == mark).all(axis=2).any(), "the red wash is drawn"
+    assert "taken again" in sheet.l_looks.cget("text")
+    assert "1 of 4" in sheet.l_looks.cget("text")
+
+
+def test_a_look_that_agrees_with_the_walk_changes_no_verdict(
+        window, tmp_path, monkeypatch):
+    """The walk's prescan at scale 1, and the same picture at 16 bits taken
+    at twice the exposure, are one measurement told two ways: what is
+    divided out (`taken`) is the whole difference."""
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    sheet.apply_common({"on": True, "rule": "mean", "overall": -1.0})
+    sheet.redraw_now()
+    before = dict(sheet.verdicts)
+    for n in range(1, 5):
+        _arrive(app, _look_result(sheet, n, factor=1.0))
+    sheet.redraw_now()
+    for n in range(1, 5):
+        assert sheet.verdicts[n].over == before[n].over, n
+        assert sheet.verdicts[n].levels == pytest.approx(
+            before[n].levels, abs=0.01), n
+
+
+def _dimmed_look(sheet, number, *, share=0.3, level=0.75, with_rail=True):
+    """A look as the session delivers it for a pass the correction dimmed:
+    its corrected picture sits at ``level`` of full scale -- under what the
+    corrected-picture test calls the rail -- though ``share`` of its blue was
+    read at the sensor's. The rail fractions say so, with the dimming that
+    put it there."""
+    walked = next(r for r in sheet.frames if r.number == number)
+    shape = walked.image.shape
+    result = _look_result(
+        sheet, number, factor=tuple(sheet.exposure.response),
+        image=np.full(shape, int(level * 65535), dtype=np.uint16))
+    rail = np.full(shape, 0.02, dtype=np.float32)
+    rail[:, : int(shape[1] * share), 2] = 1.0
+    if with_rail:
+        result.rail = rail
+        result.headroom_scale = level
+    return result, rail
+
+
+def test_a_look_whose_raw_clipped_draws_its_frame_red_and_says_why(
+        window, tmp_path, monkeypatch):
+    """The sheet called a look "none over" while 57% of its blue was at the
+    sensor's rail: the correction had dimmed the pass, the corrected picture
+    sat at 0.75, and nothing in it reached 0.999. The look carries the rail
+    fractions of its raw, and the frame is judged -- and painted -- by them."""
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    before = dict(sheet.verdicts)
+    assert not sheet.verdicts[2].over
+    shown, _calls = _drawn(sheet, monkeypatch)
+    result, rail = _dimmed_look(sheet, 2)
+    _arrive(app, result)
+    sheet.redraw_now()
+    look = sheet.looks[2]
+    assert look.rail is rail and look.headroom_scale == 0.75
+    verdict = sheet.verdicts[2]
+    assert verdict.over and not before[2].over
+    from rps7200.framing import metering_slice
+
+    # the part of the slice the sensor read at its rail, which is all of it
+    # that clips at the exposure it was taken at
+    held = float(np.mean(rail[metering_slice(result.image)][..., 2] >= 1.0))
+    assert 0.2 < held < 0.35
+    assert verdict.clipped[2] == pytest.approx(held, abs=1e-9)
+    caption = sheet._captions[2].cget("text")
+    assert f"clips: {100 * held:.1f}% of blue" in caption
+    assert "already at the rail where it was read" in caption
+    assert "prescan again" not in caption, "this is the exposure it was read at"
+    assert "corrected picture" not in caption, "its raw is held"
+    # painted red where the sensor clipped, drawn from the pictures' own samples
+    mark = np.array(gui.contact.MARK_RGB, dtype=np.uint8)
+    red = (shown[2] == mark).all(axis=2)
+    _base, cell = sheet._cell_of(next(r for r in sheet.frames
+                                      if r.number == 2))
+    assert cell is not None and cell.source[..., 2].any()
+    assert red[cell.source.any(axis=2)].all(), "every clipped sample is red"
+    assert 0.25 < red.mean() < 0.4
+    for n in (1, 3, 4):
+        assert sheet.verdicts[n] == before[n]
+
+
+def test_a_look_with_no_raw_behind_it_is_judged_on_its_picture_and_says_so(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    # the same dimmed picture, with no rail: what the sheet did before
+    result, _rail = _dimmed_look(sheet, 2, with_rail=False)
+    _arrive(app, result)
+    sheet.redraw_now()
+    assert sheet.looks[2].rail is None and sheet.looks[2].headroom_scale == 1.0
+    assert not sheet.verdicts[2].over, "nothing in it reaches 0.999"
+    # and where the corrected picture does clip, with no raw behind it, the
+    # caption says what it was judged on
+    saturated = np.full(sheet.frames[0].image.shape, 65535, np.uint16)
+    _arrive(app, _look_result(sheet, 3, image=saturated, factor=1.0))
+    sheet.redraw_now()
+    assert sheet.verdicts[3].over
+    caption = sheet._captions[3].cget("text")
+    assert "clipping judged on the corrected picture" in caption
+
+
+def test_a_rail_that_is_not_the_looks_own_shape_is_not_used(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    result, _rail = _dimmed_look(sheet, 2)
+    result.rail = result.rail[:-1]
+    _arrive(app, result)
+    sheet.redraw_now()
+    assert sheet.looks[2].rail is None
+    assert not sheet.verdicts[2].over
+    assert gui.rail_read(result) == (None, 1.0)
+
+
+def test_a_walks_prescan_is_judged_by_its_rail_and_undimmed(
+        window, tmp_path, monkeypatch):
+    """A walked frame with its rail fractions: the stats it is judged on are
+    the sensor's, and its levels have the correction's dimming put back."""
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    result = next(r for r in sheet.frames if r.number == 2)
+    shape = result.image.shape
+    plain = sheet._stats_of(result)
+    assert plain.rail is None and plain.headroom_scale == 1.0
+    result.rail = np.zeros(shape, dtype=np.float32)
+    middle = shape[1] // 2
+    result.rail[:, middle - 10:middle + 10, 0] = 1.0
+    result.headroom_scale = 0.8
+    result.image = result.image.copy()           # a new picture is read again
+    held = sheet._stats_of(result)
+    assert held.rail is not None and held.headroom_scale == 0.8
+    assert held.source_clipped[0] > 0.0
+    assert held.levels[1] == pytest.approx(
+        min(1.0, plain.levels[1] / 0.8), abs=1e-3)
+
+
+def test_a_turned_frame_turns_its_look(window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    _arrive(app, _look_result(sheet, 2))
+    look = sheet.looks[2]
+    straight = sheet._base_of(next(r for r in sheet.frames if r.number == 2))
+    sheet._rotate(2, 90)
+    result = next(r for r in sheet.frames if r.number == 2)
+    turned = sheet._base_of(result)
+    expected = gui.contact.to_base(sheet._cell_pixels(result, look.image),
+                                   look.taken)
+    assert np.array_equal(turned, expected)
+    assert turned.shape[:2] == straight.shape[:2][::-1] or (
+        turned.shape != straight.shape)
+    assert sheet._bases[2][0][1] == 90
+    assert sheet._bases[2][0][3] == id(look.image)
+
+
+def test_a_look_taken_at_another_exposure_is_still_a_measurement_and_is_said(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, *_ = _look_sheet(window, tmp_path, monkeypatch)
+    _arrive(app, _look_result(sheet, 1, factor=tuple(sheet.exposure.response)))
+    assert "taken at the exposure now chosen" in gui.looks_said(
+        sheet.looks, [1, 2], sheet.exposure)
+    sheet.v_stops["overall"].set(1.0)
+    sheet._slider_moved()
+    sheet.redraw_now()
+    assert "stops from where they were taken" in sheet.l_looks.cget("text")
+    assert "1 still from the walk's prescan" in gui.looks_said(
+        sheet.looks, [1, 2], sheet.exposure)
+
+
+def test_a_look_ends_as_neither_a_walk_nor_a_roll(window, tmp_path, monkeypatch):
+    from rps7200.session import Event, Look
+
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    called = []
+    for name in ("_walk_ended", "_report_held", "_roll_ended"):
+        monkeypatch.setattr(app, name, lambda _n=name: called.append(_n))
+    look = Look(out=str(folder), numbers=(1,), exposure_scale=(1.0, 1.0, 1.0))
+    app._handle(Event(kind="state", text="looking again", busy=True, done=1,
+                      job=look))
+    assert app._look_running is True and app._running_job is look
+    assert app._roll_jobs == {}
+    app._handle(Event(kind="finished", text="looked at 1 frame"))
+    assert called == [] and app._look_running is False
+    app._handle(Event(kind="state", text="idle", busy=False, done=1))
+    app._look_running = True
+    app._handle(Event(kind="failed", text="the film ended first"))
+    assert called == [] and app._look_running is False
+    # a look dropped before it began is no look in hand
+    app._look_running = True
+    monkeypatch.setattr(app.session, "outstanding", lambda: [])
+    app._handle(Event(kind="dropped", text="stopped", job=look))
+    assert app._look_running is False
+
+
+def test_a_look_handed_over_forgets_where_an_aim_click_measured_from(
+        window, tmp_path, monkeypatch):
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch)
+    app._aim_from = 7
+    sheet.ticks[1].set(True)
+    sheet._look()
+    assert jobs and app._aim_from is None
+
+
+def test_a_look_through_the_real_session_reaches_the_sheet_and_is_found_again(
+        stored_with_raw, window, tmp_path, monkeypatch):
+    """The whole path on the demo stand-in: the window hands a `Look` to a
+    real `ScanSession`, its pictures come back as kind "look" to the sheet
+    alone, each is filed in the library, nothing is written in the strip's
+    folder -- and a sheet opened again in a later session finds them from
+    the library, and none of another walk's."""
+    app, root, sheet, folder, said, asked, jobs = _look_sheet(
+        window, tmp_path, monkeypatch, count=4, capture=False)
+    app.on_calibrate("measure")
+    _until_idle(app, root)
+    assert app.calibrated, app.log.get("1.0", "end")
+    before = sorted((p.name, p.stat().st_mtime_ns) for p in folder.iterdir())
+    survey = list(app.survey)
+    for n, tick in sheet.ticks.items():
+        tick.set(n in (2, 3))
+    sheet._look()
+    _until_idle(app, root)
+    assert not app._look_running, app.log.get("1.0", "end")
+    assert sorted(sheet.looks) == [2, 3], app.log.get("1.0", "end")
+    assert app.survey == survey
+    after = sorted((p.name, p.stat().st_mtime_ns) for p in folder.iterdir())
+    assert after == before, "a look writes nothing in the strip's folder"
+    from rps7200.session import look_prescans
+
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and (
+            len(look_prescans(app.session.root, folder, WALK_ID)) < 2
+            or any(look.entry is None for look in sheet.looks.values())):
+        _pump(root, 50)
+    filed = look_prescans(app.session.root, folder, WALK_ID)
+    assert sorted(filed) == [2, 3]
+    assert all(look.entry is not None and Path(look.entry) == filed[n]
+               for n, look in sheet.looks.items())
+    # a later session: the sheet and the window's own memory gone
+    held = {n: look.image.copy() for n, look in sheet.looks.items()}
+    rails = {n: (look.rail, look.headroom_scale)
+             for n, look in sheet.looks.items()}
+    app._close_sheet()
+    app._looks, app._looks_of = {}, None
+    app.open_roll(folder)
+    again = app.sheet
+    assert sorted(again.looks) == [2, 3]
+    for n, look in again.looks.items():
+        assert look.taken == sheet.looks[n].taken
+        assert look.image.shape == held[n].shape
+        assert np.array_equal(look.image, held[n])
+        # where it stood against the sensor's rail is read back from the
+        # entry's own raw, and is what the live look came with
+        assert rails[n][0] is not None and look.rail is not None
+        assert np.array_equal(look.rail, rails[n][0]), n
+        assert look.headroom_scale == pytest.approx(rails[n][1], abs=1e-9)
+    # another walk over the same strip: those looks are not this walk's
+    survey_json = folder / "survey.json"
+    walk = json.loads(survey_json.read_text(encoding="utf-8"))
+    walk["walk_id"] = "walked-again"
+    survey_json.write_text(json.dumps(walk), encoding="utf-8")
+    app._close_sheet()
+    app.open_roll(folder)
+    assert app.sheet.looks == {}
