@@ -198,6 +198,54 @@ stand-in only; nothing below has touched the scanner.
   has the same two looks (nothing makes the output folder during a job, so it
   does not race there).
 
+### Left open by the window geometry work, 2026-12-06 (`fix/gui-window-geometry`)
+
+Where windows open and how small they may be (CLAUDE.md, *Windows open over
+their parent*). Written and run on the demo window only, on macOS, a 1440 x 900
+screen at Tk scaling 1.33.
+
+- **Untried on Windows and Linux, and on a second monitor.** The sizes are
+  worked out from what the controls ask, so they should move with the font,
+  but `USABLE` (85% of the screen's height) is one Mac's menu bar and dock,
+  and a taskbar on the left or a 125% display may want another. The calibration
+  question's "opens somewhere weird" was never seen here: the cause named in
+  `windowing`'s docstring (a position clamped to 0 on a monitor to the left of
+  or above the main one) is a reading of the old code. *Needs:* the same
+  window on the machine it was seen on, and Stefan saying whether it still
+  happens, with where the other monitor is.
+- **Native dialogs are the system's to place.** The file chooser and the
+  message boxes are given the window in use as their parent
+  (`windowing.messagebox`, `filedialog`, `simpledialog`) and nothing more:
+  where the toolkit puts a dialog over its parent is the system's rule. Seen
+  on macOS only, where it is over that window; the tour cannot press them
+  (they are replaced in it), and no test opens a real one -- one did once and
+  hung the suite.
+- **The sheet cannot be narrower than its four-column grid, 1011 pixels here.**
+  A reflow to fewer columns in a narrow window is not built; a smaller screen
+  than that gets the screen's width and a grid that scrolls sideways.
+- **The main window's own position is not looked at.** `_fits` keeps its size
+  inside the screen and says why it leaves the position alone; a saved position
+  on a monitor that has gone is still the window manager's to rescue.
+- **A label that changes its text without a variable** (`configure(text=...)`)
+  does not re-measure its window by itself, and neither does the sheet's
+  footer count, which has a variable and is left unmeasured on purpose (a
+  slider writes it on every step, and measuring the sheet costs 0.2-0.3 s). The
+  sheet is measured when it is built and when its switch is toggled
+  (`_fit_window`, which is why the toggle takes 0.6 s where it took 0.3), so
+  its exposure, looks and options lines and a footer that has grown to a
+  second line can leave the window's smallest height up to a line short, 16
+  pixels, with the switch off; with it on that height is the screen's already.
+  A window that does name its variable is measured 200 ms after its last write,
+  so one made as small as it may be and then given a longer sentence is short
+  of a line for that long.
+- **The frame position window is 26 pixels taller than it was**, 730 for the
+  reading's line of its own, so that its picture stays 726 x 487 on the demo's
+  walk (687 x 461 at the old 704). On a screen that holds a window less than 760 high with its
+  title bar it is given what there is, and the picture is smaller.
+- **The pane tests drag with synthetic mouse events**, which the aqua theme's
+  divider takes; on a theme whose divider is thinner the drag test skips and
+  `_restore_sashes` and the resize test are what hold.
+
 ### Found by the demo-gui-tester, 2026-09-30
 
 Left open when `fix/gui-tour-findings` was merged. Each was seen in the demo

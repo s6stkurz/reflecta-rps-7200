@@ -550,6 +550,90 @@ and the tour replays `demo_fit["exposure"]` before it calls a pass bit-true.
 `make run-demo` and `make run-sheet` are the exercises. Anything they cannot
 reach is untested with no device on the bus.
 
+## Windows open over their parent, and have a smallest size
+
+Stefan, 2026-12-05: a window "opens somewhere weird", the main window and the
+contact sheet "can be made so small that you cannot see them", and made
+small, "some options disappear". `tools/windowing.py` is the one place the
+rules live; its arithmetic is plain functions on rectangles
+(`tests/test_windowing.py`, no screen), and the windows are checked in
+`tests/test_gui.py` ("where windows open", "the smallest a window may be").
+
+- **A window opens in the middle of the window it came from, wholly on the
+  screen that window is on.** Every `Toplevel` ends its construction with
+  `windowing.open_over(top, parent, size=...)`: give `size` where it has one,
+  before anything lays it out, or Tk maps it where the window manager likes
+  first. The two are centred by what each covers, title bar included
+  (`windowing.framed`): by the client areas alone a window sat half a title
+  bar, 14 pixels, low. One that grows after it is opened -- the contact sheet,
+  to what its pictures ask -- is put in the middle again at the size it ends
+  with (`_fit_window(centre=True)`, once, as it is built: a window the operator
+  has moved is only ever kept on the screen). One larger than its parent lines
+  up with the parent's top left corner
+  and is then kept on the screen; a parent on a display Tk cannot measure
+  (macOS reports the main one only) is not second-guessed. The calibration
+  question used to clamp its position to 0, which on a second monitor to the
+  left of or above the main one is the corner of *the other screen*; that was
+  not reproduced here (one display), so the rule is what was built, not a
+  confirmed cause.
+- **Dialogs are `windowing.messagebox`, `filedialog` and `simpledialog`**
+  (what `tools/gui.py` calls them), never `tkinter.messagebox` directly: they
+  open over the window in use (`working_window`, the one with the keyboard)
+  unless the call names a `parent`. They are singletons in a module that is
+  *imported*, not one per copy of `tools/gui.py`, because the tests load that
+  file more than once (`load_tool`) and a test that replaces
+  `messagebox.showinfo` has to replace the one the window it drives calls --
+  the first version did not, and a real macOS dialog opened and hung the suite.
+- **Every window has a smallest size**, `windowing.keep_whole(top, wrapped)`
+  once it is built and again whenever what it holds changes size: as wide as
+  its widest row that cannot wrap, then as tall as its controls need at that
+  width, never more than `USABLE` (85%) of the screen's height -- a window
+  manager holds a window to what its menu bar and dock leave, 774 of 900
+  pixels here, so a sheet that asked for 816 was given 774. A sentence that
+  sits in a window is added to its `Wrapped` (`add(label, pad=..., var=...)`)
+  so it wraps to the width the window has; **`var=` names its `StringVar`**,
+  and the smallest height follows the text, because the frame position
+  window's reading is one line or three -- measured again once the text has
+  stopped changing (`Wrapped.SETTLE_MS`, 200 ms) and not for a write of the
+  text it already holds, because working a size out is two layouts of the
+  whole window (0.2-0.3 s on the sheet) and done on every step of a slider the
+  sheet's count made it stutter; **that count is therefore not given `var=`**.
+  **A window is measured once it has been laid out the first time**
+  (`Wrapped.keep_whole_soon`, at the end of a constructor), not as it is
+  built: measured at once, a new window is laid out for the first time by
+  the measuring and twice over, and the shortcuts' 250 widgets took 2.8 s to
+  open where they take 1.25 s (cold, measured both ways). The sheet is the
+  exception, measured at once in `_fit_window`, because it grows to what it
+  asks and reads the sizes straight away. A window that cannot be resized -- the calibration question,
+  Duplicate's dialog and the filing notice are `resizable(False, False)` --
+  has no smallest size to keep. A scrolled canvas asks for its inner
+  frame's width (`follow_width`); left alone it asks 378 whatever it holds,
+  and the window's smallest size never saw the table in it. **Measure with the
+  labels held** (`Wrapped.measuring`): a window that has just been given a
+  size gets its resize delivered *inside* `update_idletasks`, which wrapped the
+  labels to the window's width mid-measurement and made the answer that width.
+- **What must stay is packed from the bottom, ahead of what gives way**
+  (`side="bottom"`, `before=body`): packed last, the buttons were the first
+  thing a short window lost. The table, the list, the picture and the log are
+  what is cut short.
+- **The main window's panes** have a least each (`windowing.PaneLimits`, the
+  `_left_least` ... `_bottom_least` of `ScannerGui`), held on every drag, on
+  release and on every resize -- a `ttk.PanedWindow` has no minimum of its own
+  and shares a shrinking window out by weight down to nothing -- and on the
+  sashes restored from the settings file. The window's `minsize` follows from
+  them (`_refit_minimum`), never less than the old 900 x 600. The control
+  column is as wide as its controls ask: 335 pixels on this Mac where its
+  canvas asked for 262, which cut the right of every row off. The pointer's
+  readout is at the right of the caption's line and the caption wraps to what
+  it leaves (`_wrap_caption`): packed unwrapped beside it, the end of every
+  long caption was cut off. The caption's height is part of the picture's
+  pane's least, and the window's smallest follows it (`_notes_changed`); the
+  pane itself is held by `PaneLimits` when its contents ask for another size.
+- **Measured on macOS only**, a 1440 x 900 screen at Tk scaling 1.33. The
+  figures above (774, 335, the minimum sizes) are that display's; the rules
+  are content-based so they move with another, and are untried on Windows and
+  Linux (TODO.md).
+
 ## Measuring
 
 **Measure the file you delivered, never a recomputation of it.** A whole round
