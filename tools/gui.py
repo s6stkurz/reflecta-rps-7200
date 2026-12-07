@@ -3129,7 +3129,12 @@ class ScannerGui:
                   "Take the strip OUT of the transport first. Unlike a "
                   "calibration, this is measured with nothing in the light "
                   "path. Put it back afterwards: the next calibration and "
-                  "every scan are made with the film in.")).pack(anchor="w")
+                  "every scan are made with the film in.\n\n"
+                  "The scanner forgets the gain a calibration was taken at "
+                  "when a session ends, so calibrate in this window first "
+                  "(film in) and then measure; if you have not, the window "
+                  "asks for the calibration before it starts.")
+        ).pack(anchor="w")
         kept = self._scan_path_age()
         ttk.Label(frame, foreground="#777",
                   text=("It has not been measured." if kept is None

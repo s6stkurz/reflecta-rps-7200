@@ -249,11 +249,35 @@ screen at Tk scaling 1.33.
 ### Left open by the scan-path correction, 2026-12-06 (`fix/shading-left-band`)
 
 The correction is in `rps7200/scanpath.py` and the window's **Measure scan
-path ...** button (`docs/shading-calibration-plan.md`). Proved offline on the
-stored empty-transport passes; the button has **not been pressed on the
-scanner**, so its first run is an "ask Stefan first" run: film out, about
-40-70 s at 900 dpi, one RGB pass.
+path ...** button (`docs/shading-calibration-plan.md`). Run on the scanner
+2026-12-07 through the session's own job (`ScanSession` + `MeasureScanPath`,
+the very job the button hands over, no Tk): measured R +2.6%, G +2.5%, B +2.3%
+at elements 291-295, kept beside the reference; a fresh calibration then
+picked it up by itself, and a clear-film scan at 900 dpi lost the line (hill
+step R +1.63 -> -0.01%, G +1.36 -> -0.21%, B +0.97 -> -0.45%; local contrast
+1.7-1.9% -> 0.4-0.5%). **The Tk button itself has not been pressed on the
+scanner** -- what was seen is provisional until it is (Stefan's window).
 
+- **What the clear film still shows after it.** Blue is over-corrected by
+  about 0.45% where the line was (the scan was metered at x3.8/7.6/10 and the
+  correction measured at x1: it is gain-type, but blue at 10x is the least
+  proven), and the right edge reads about 1.1% low, the film's bowl. The
+  colour-opposed deviation over columns 40-90 is ~1.0% before and after --
+  the line is nearly the same in all three colours, so that metric cannot see
+  it; use the plain profile or the local contrast.
+- **The gain guard makes the measurement a same-session job.** A new session
+  reads the scanner's gain as 0/0/0 (seen 2026-12-06 and -07, twice, with a
+  reference taken at 39/33/21 minutes or a day before; whether closing the
+  session or a power cycle does it was not separated), so `_reference_moved`
+  refuses the job until the window has calibrated in this session -- or
+  "Use it anyway", which the window offers. Red's gain also drifted 39 -> 37
+  within minutes of the empty pass and refused the next scan: nothing new, but
+  it means a measure-then-scan run wants a calibration just before the scan.
+  The stored correction carries over to that calibration.
+- **READ STATE byte 8 read 0 ("loaded") on an empty transport**, 2026-12-06
+  (`tools/check_scanner.py`, film out as Stefan said, and the pass after read
+  as empty). One observation against the "1 empty, 0 loaded" measurement in
+  CLAUDE.md; not chased.
 - **The cause is unknown.** Every reference since 2026-12-03 has the dip at
   elements ~190-320; whether the ones before it do was not checked, and what
   changed in the transport around then has not been found. A cause found and removed

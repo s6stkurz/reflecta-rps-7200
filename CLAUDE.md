@@ -1131,8 +1131,13 @@ It needs a power cycle afterwards, so avoid these:
   for the film OUT, so **ask Stefan first**, as for any scanner run. Not
   covered: infrared, and the film's own shelf and bowl (-2.5% over ~45
   columns, -1 to -2% at the edges). The cause is unknown and the correction
-  goes stale if it is removed. **Beta in the sense that the button has not
-  been pressed on the scanner**; describe it so.
+  goes stale if it is removed. Run on the scanner 2026-12-07 through the
+  session's job, and a clear-film scan lost the line (local contrast 1.8% ->
+  0.4%); **the Tk button itself has not been pressed on the scanner**, so
+  describe it that way. It is a same-session job: a new session reads the
+  scanner's gain as 0/0/0, `_reference_moved` refuses until the window has
+  calibrated (or "Use it anyway"), so calibrate, take the film out, measure,
+  put it back.
 - **There is no vignette, and no vignette correction should be added.** Measured
   2026-08-30 by rotating an IT8 through all four insertions plus an empty-transport
   flat; see `docs/vignette-plan.md`. The ~39% falloff across the frame is real but

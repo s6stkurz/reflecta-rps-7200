@@ -121,6 +121,18 @@ transport`, no copy delivered -- and keeps the correction only if the pass
 looks empty (it reads at least half of what the reference measured) and clear
 (no element departs by more than 8%).
 
+**On the scanner, 2026-12-07** (the session's `MeasureScanPath` job, which is
+what the button hands over; the Tk button itself not pressed). Empty transport,
+900 dpi RGB, one pass: R +2.6%, G +2.5%, B +2.3% at elements 295, 291, 295.
+That pass, corrected, goes from a 2.6-2.9% column-profile span to 0.3-0.4% --
+not independent, it is the pass the correction came from. The independent
+check is the clear orange film (unexposed C-41), 900 dpi, after a *fresh*
+calibration which attached the stored correction on its own: the step of the
+hill against the plateau beside it goes R +1.63 -> -0.01%, G +1.36 ->
+-0.21%, B +0.97 -> -0.45%, and the largest local contrast (9 columns against
+101) from 1.7-1.9% to 0.4-0.5%. Left: blue over by ~0.45% there, the right
+edge ~1.1% low, and whatever the film itself puts on the left.
+
 **Offline, before any of it was built.** The map from the 900 dpi empty pass,
 applied to the stored passes at every resolution and to film scans, took the
 local contrast of the line about 5x lower.
