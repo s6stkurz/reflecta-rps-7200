@@ -2210,6 +2210,202 @@ def test_a_calibration_that_left_no_reference_is_asked_for_again(window,
     assert app._calibrate_prompt is not None
 
 
+# -- the scan-path measurement: a button that asks for the film OUT ----------
+
+
+def _scan_path_button(app, text):
+    for widget in gui._descendants(app._scan_path_prompt):
+        if widget.winfo_class() == "TButton" and widget.cget("text") == text:
+            return widget
+    raise AssertionError(f"no {text!r} button in the question")
+
+
+def _scan_path_tick(app):
+    for widget in gui._descendants(app._scan_path_prompt):
+        if widget.winfo_class() == "TCheckbutton":
+            return widget
+    raise AssertionError("no tick in the question")
+
+
+def _measuring(app, tmp_path):
+    """A window that is calibrated, its reference somewhere it can keep a
+    correction beside, and its jobs collected."""
+    app.calibrated = True
+    app.session.reference = str(tmp_path / "calibration" / "shading.npz")
+    (tmp_path / "calibration").mkdir(exist_ok=True)
+
+
+def test_measuring_the_scan_path_asks_for_the_film_out_before_anything_starts(
+        window, monkeypatch, tmp_path):
+    """The opposite question from a calibration's: only he can see the
+    transport, and a pass meant to be empty must not be taken through film
+    on the strength of a button."""
+    from rps7200.session import MeasureScanPath
+
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    _measuring(app, tmp_path)
+    app.b_scan_path.invoke()
+    root.update()
+    assert app._scan_path_prompt is not None and jobs == []
+    assert "selected" not in _scan_path_tick(app).state()
+    _scan_path_button(app, "Measure now").invoke()
+    root.update()
+    assert jobs == [], "started without being told the film is out"
+    assert app._scan_path_prompt is not None, "refused by closing the question"
+    _scan_path_tick(app).invoke()
+    _scan_path_button(app, "Measure now").invoke()
+    root.update()
+    assert jobs == [MeasureScanPath(reference=app.session.reference)]
+    assert app._scan_path_prompt is None and not _toplevels(root)
+
+
+def test_a_bare_return_does_not_start_the_measurement(window, monkeypatch,
+                                                      tmp_path):
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    _measuring(app, tmp_path)
+    app.ask_to_measure_scan_path()
+    top = app._scan_path_prompt
+    _press(top, "<Return>")
+    root.update()
+    assert jobs == [] and app._scan_path_prompt is top
+    notes = [str(w.cget("text")) for w in gui._descendants(top)
+             if w.winfo_class() == "TLabel"]
+    assert any("Nothing started" in n for n in notes), notes
+    _scan_path_tick(app).invoke()
+    _press(top, "<Return>")
+    root.update()
+    assert len(jobs) == 1 and app._scan_path_prompt is None
+
+
+def test_the_other_answers_to_the_question_measure_nothing(window, monkeypatch,
+                                                           tmp_path):
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    _measuring(app, tmp_path)
+    app.ask_to_measure_scan_path()
+    _scan_path_tick(app).invoke()
+    _press(app._scan_path_prompt, "<Escape>")
+    root.update()
+    assert jobs == [] and app._scan_path_prompt is None
+    app.ask_to_measure_scan_path()
+    _scan_path_button(app, "Not now").invoke()
+    root.update()
+    assert jobs == [] and not _toplevels(root)
+
+
+def test_the_tick_is_asked_again_every_time_for_the_empty_transport(
+        window, monkeypatch, tmp_path):
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    _measuring(app, tmp_path)
+    app.b_scan_path.invoke()
+    _scan_path_tick(app).invoke()
+    _scan_path_button(app, "Measure now").invoke()
+    root.update()
+    assert len(jobs) == 1
+    app.b_scan_path.invoke()
+    root.update()
+    assert "selected" not in _scan_path_tick(app).state()
+
+
+def test_pressed_twice_it_raises_the_one_question(window, monkeypatch, tmp_path):
+    app, root = window
+    monkeypatch.setattr(app.session, "submit", lambda job: None)
+    _measuring(app, tmp_path)
+    app.b_scan_path.invoke()
+    app.b_scan_path.invoke()
+    root.update()
+    assert len(_toplevels(root)) == 1
+
+
+def test_with_no_calibration_it_asks_for_one_first(window, monkeypatch, tmp_path):
+    """Measured against a reference, so a window with none offers the
+    calibration it needs and not the question about the film."""
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    app.session.reference = str(tmp_path / "calibration" / "shading.npz")
+    assert app.calibrated is False
+    app.b_scan_path.invoke()
+    root.update()
+    assert app._calibrate_prompt is not None and app._scan_path_prompt is None
+    assert jobs == []
+
+
+def test_the_answer_waits_for_the_scanner_to_finish(window, monkeypatch,
+                                                    tmp_path):
+    """The question is not a modal, so it can still be up when a job starts."""
+    app, root = window
+    jobs = []
+    monkeypatch.setattr(app.session, "submit", jobs.append)
+    shown = []
+    monkeypatch.setattr(gui.messagebox, "showinfo",
+                        lambda *a, **k: shown.append(a))
+    _measuring(app, tmp_path)
+    app.ask_to_measure_scan_path()
+    _scan_path_tick(app).invoke()
+    monkeypatch.setattr(app, "_working", lambda: True)
+    _scan_path_button(app, "Measure now").invoke()
+    root.update()
+    assert jobs == [] and shown and "working" in shown[0][1]
+    assert app._scan_path_prompt is not None, "the question stays open"
+
+
+def test_the_button_greys_with_the_other_controls_while_a_job_runs(window):
+    app, root = window
+    app._set_busy(True)
+    assert str(app.b_scan_path.cget("state")) == "disabled"
+    app._set_busy(False)
+    assert str(app.b_scan_path.cget("state")) == "normal"
+
+
+def test_the_line_under_the_button_says_when_it_was_measured(window, tmp_path):
+    """Once a month is a thing to be told, not to be remembered."""
+    from rps7200 import scanpath
+
+    app, root = window
+    _measuring(app, tmp_path)
+    app._sync_scan_path()
+    assert app.v_scan_path.get() == "scan-path correction: not measured"
+    when = time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                         time.gmtime(time.time() - 20 * 24 * 3600))
+    f = np.ones(64)
+    scanpath.save(scanpath.path_beside(app.session.reference),
+                  scanpath.ScanPath(factor={c: f for c in range(3)},
+                                    measured_utc=when, resolution_dpi=900))
+    app._sync_scan_path()
+    said = app.v_scan_path.get()
+    assert when[:10] in said and "20 days ago" in said, said
+    scanpath.path_beside(app.session.reference).write_bytes(b"cut short")
+    app._sync_scan_path()
+    assert app.v_scan_path.get() == "scan-path correction: not measured"
+
+
+def test_the_line_is_read_again_when_the_measurement_ends(window, monkeypatch,
+                                                          tmp_path):
+    from rps7200 import scanpath
+    from rps7200.session import Event, MeasureScanPath
+
+    app, root = window
+    _measuring(app, tmp_path)
+    job = MeasureScanPath(reference=app.session.reference)
+    app._handle(Event(kind="state", text="measuring", busy=True, job=job,
+                      done=1))
+    assert app._running_job is job
+    f = np.ones(64)
+    scanpath.save(scanpath.path_beside(app.session.reference),
+                  scanpath.ScanPath(factor={c: f for c in range(3)},
+                                    measured_utc="2026-12-06T10:00:00Z"))
+    app._handle(Event(kind="state", text="idle", busy=False))
+    assert "2026-12-06" in app.v_scan_path.get()
+
+
 # -- the two live time estimates ---------------------------------------------
 #
 # _progress() and _update_roll_eta() are driven directly with controlled
@@ -3782,7 +3978,7 @@ def test_no_shortcut_moves_film_or_calibrates(window, tmp_path, monkeypatch):
     negative or a wedged device, so no key reaches those on any terms --
     pressed, every one of them, in all three windows, with every question
     answered yes."""
-    from rps7200.session import Calibrate, Move
+    from rps7200.session import Calibrate, MeasureScanPath, Move
 
     app, root = window
     app.calibrated = True
@@ -3799,7 +3995,8 @@ def test_no_shortcut_moves_film_or_calibrates(window, tmp_path, monkeypatch):
                 run()
                 root.update()
     assert reached == []
-    assert not [j for j in jobs if isinstance(j, (Move, Calibrate))], jobs
+    assert not [j for j in jobs
+                if isinstance(j, (Move, Calibrate, MeasureScanPath))], jobs
 
 
 def test_every_key_that_starts_a_pass_asks_first(window, monkeypatch):

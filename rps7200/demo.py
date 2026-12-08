@@ -659,6 +659,18 @@ class DemoScanner:
                 "summary": "shading calibrated (demo)"
                            + (f", saved {saved}" if saved else ", not cached")}
 
+    def scan_path_blocker(self) -> str | None:
+        """The driver's answer to "can a scan-path correction be measured?",
+        which here is no: every picture this stand-in serves is a stored
+        frame of film, and the measurement needs a pass through an empty
+        transport, which it has none of. Said before anything moves, and the
+        job fails as any does (`ScanSession._measure_scan_path`); no control
+        is greyed for it."""
+        return ("the demo has no empty transport to measure: every picture "
+                "it serves is a stored frame of film, and the scan-path "
+                "correction is measured from a pass with the film out -- "
+                "on the real scanner")
+
     def _marked(self, path: Path) -> bool:
         """Whether ``path`` is what `_mark` writes."""
         try:

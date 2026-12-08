@@ -26,6 +26,7 @@ else. Nothing moves the mechanism until a button is pressed.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import ctypes
 import itertools
@@ -51,8 +52,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from rps7200 import (                                     # noqa: E402
-    contact, export, hostload, library, locks, preview, settings, shortcuts,
-    storage,
+    contact, export, hostload, library, locks, preview, scanpath, settings,
+    shortcuts, storage,
 )
 from rps7200.console import (                             # noqa: E402
     ConsoleClose,
@@ -114,12 +115,14 @@ from rps7200.session import (                              # noqa: E402
     MOVE_S,
     NOT_FILED,
     NUMBERING,
+    SCAN_PATH_DPI,
     SETTING_ALIASES,
     SPACE_WARN,
     UNFILED,
     Approved,
     Calibrate,
     Look,
+    MeasureScanPath,
     Move,
     Prescan,
     Result,
@@ -716,6 +719,7 @@ class ScannerGui:
         # The session's "calibrated" event then says how it actually ended.
         self.calibrated = False
         self._calibrate_prompt = None        # "calibrate first", while open
+        self._scan_path_prompt = None        # "take the film out", while open
         self._session_closed = False
         self._last_nudge = 0                 # which way the film last went
         self._zoom = 0.0                     # 0 = fit; otherwise pixels per pixel
@@ -2235,6 +2239,15 @@ class ScannerGui:
         self.v_estimate = tk.StringVar()
         ttk.Label(box, textvariable=self.v_estimate,
                   foreground="#777").pack(anchor="w")
+        # Once a month, with the film OUT: the one control here that asks for
+        # an empty transport, which is why it is set apart and asks first.
+        self.b_scan_path = ttk.Button(box, text="Measure scan path ...",
+                                      command=self.on_measure_scan_path_pressed)
+        self.b_scan_path.pack(fill="x", pady=(10, 2))
+        self.v_scan_path = tk.StringVar()
+        ttk.Label(box, textvariable=self.v_scan_path, foreground="#777",
+                  wraplength=210, justify="left").pack(anchor="w")
+        self._sync_scan_path()
 
     def _build_transport(self, parent: ttk.Frame) -> None:
         box = self._panel(parent, "Transport")
@@ -3027,6 +3040,168 @@ class ScannerGui:
     def _sync_calibration(self) -> None:
         self.b_calibrate.configure(
             text="Calibrate again" if self.calibrated else "Calibrate")
+
+    def _scan_path_age(self) -> tuple[str, float] | None:
+        """When the correction kept beside the reference was measured, and
+        how many hours ago; None where there is none, or it cannot be read.
+
+        Read from its file, as a scan reads it: the file is the truth, and a
+        correction measured by another window or the tools is found here too.
+        """
+        try:
+            found = scanpath.load(scanpath.path_beside(self.session.reference))
+            measured = calendar.timegm(
+                time.strptime(found.measured_utc, "%Y-%m-%dT%H:%M:%SZ"))
+        except (OSError, ValueError):
+            return None
+        return found.measured_utc[:10], max(0.0, (time.time() - measured) / 3600)
+
+    def _sync_scan_path(self) -> None:
+        """What the line under the button says: when it was last measured.
+
+        An hour-old measurement and a half-year-old one read the same on the
+        pictures, so the age is the whole point of the line: "once a month"
+        is a thing to be told, not to be remembered.
+        """
+        kept = self._scan_path_age()
+        self.v_scan_path.set(
+            "scan-path correction: not measured" if kept is None
+            else f"scan-path correction measured {kept[0]}, "
+                 f"{_age(kept[1])} ago")
+
+    def on_measure_scan_path_pressed(self) -> None:
+        """The panel's button: asks what is in the transport first.
+
+        The opposite question from a calibration's. A calibration is made
+        with the film in; this is one pass through an EMPTY transport, so
+        the correction describes the scanner and nothing about any film
+        (`rps7200/scanpath.py`). Only Stefan can see the transport, so it
+        asks, every time, and starts nothing until it is told the film is out.
+        """
+        if self._no_scanner("Measure scan path"):
+            return
+        # Measured against a reference, so a calibration comes first.
+        if self._calibration_missing():
+            return
+        self.ask_to_measure_scan_path()
+
+    def ask_to_measure_scan_path(self, parent=None) -> None:
+        """Offer the measurement, and start it only once the film is out.
+
+        Not a modal, as the calibration's question is not: a modal sits inside
+        the event pump and stops it. Pressed twice, it raises the one already
+        open. The tick is never remembered -- a strip put back since the last
+        time is exactly the case it exists for -- and a bare Return, which
+        starts nothing, says so.
+        """
+        if self._scan_path_prompt is not None:
+            try:
+                self._scan_path_prompt.lift()
+                self._scan_path_prompt.focus_force()
+                return
+            except tk.TclError:
+                self._scan_path_prompt = None
+        parent = parent or self.root
+        top = tk.Toplevel(parent)
+        self._scan_path_prompt = top
+        top.title("Measure scan path")
+        top.transient(parent)
+        top.resizable(False, False)
+        frame = ttk.Frame(top, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, font=_font(13, bold=True),
+                  text="Measure the scan path with the film out").pack(anchor="w")
+        pass_s = estimate_seconds(SCAN_PATH_DPI, False)
+        ttk.Label(
+            frame, wraplength=430, justify="left", padding=(0, 8),
+            text=("The calibration reads the sensor at one end of the "
+                  "carriage's travel, and there finds about 2% less light at "
+                  "some elements than a scan does. Every corrected picture "
+                  "then has a line the height of the frame, on the left: "
+                  "brighter in the negative, darker once it is inverted.\n\n"
+                  f"This takes one {SCAN_PATH_DPI} dpi pass through "
+                  f"an EMPTY transport (about {_duration(pass_s)}, longer "
+                  "from cold), works out what the scan found that the "
+                  "calibration did not promise, and keeps it beside the "
+                  "reference. Every scan after is divided by it. Once a "
+                  "month is enough, or after the scanner has been cleaned or "
+                  "moved.\n\n"
+                  "Take the strip OUT of the transport first. Unlike a "
+                  "calibration, this is measured with nothing in the light "
+                  "path. Put it back afterwards: the next calibration and "
+                  "every scan are made with the film in.\n\n"
+                  "The scanner forgets the gain a calibration was taken at "
+                  "when a session ends, so calibrate in this window first "
+                  "(film in) and then measure; if you have not, the window "
+                  "asks for the calibration before it starts.")
+        ).pack(anchor="w")
+        kept = self._scan_path_age()
+        ttk.Label(frame, foreground="#777",
+                  text=("It has not been measured." if kept is None
+                        else f"Last measured {kept[0]}, {_age(kept[1])} ago.")
+                  ).pack(anchor="w")
+
+        # Unticked every time the prompt opens, as the calibration's is.
+        out = tk.BooleanVar(master=top, value=False)
+        check = ttk.Checkbutton(frame, variable=out,
+                                text="The transport is empty -- the film is out")
+        check.pack(anchor="w", pady=(12, 0))
+        refused = ttk.Label(frame, foreground="#e0605a", wraplength=430,
+                            justify="left")
+        refused.pack(anchor="w")
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(14, 0))
+
+        def choose(go: bool) -> None:
+            if go:
+                if not out.get():
+                    refused.configure(
+                        text="Nothing started. Tick that the transport is "
+                             "empty first -- only you can see it.")
+                    check.focus_set()
+                    return
+                self.on_measure_scan_path()           # closes this prompt
+                return
+            self._scan_path_prompt = None
+            top.destroy()
+
+        top.protocol("WM_DELETE_WINDOW", lambda: choose(False))
+        ttk.Button(buttons, text="Not now",
+                   command=lambda: choose(False)).pack(side="left")
+        ttk.Button(buttons, text="Measure now",
+                   command=lambda: choose(True)).pack(side="right")
+        check.focus_set()
+        top.bind("<Return>", lambda _e: choose(True))
+        top.bind("<Escape>", lambda _e: choose(False))
+        windowing.open_over(top, parent)
+
+    def on_measure_scan_path(self) -> None:
+        """Start the measurement: the answer to the prompt, never a control.
+
+        Reached once the film has been confirmed out of the transport.
+        Nothing else calls it, and no key does (`shortcuts.NEVER_BOUND`).
+        Not while the scanner works: the prompt is not a modal, so it stays up
+        through a move or a roll, and the measurement is refused here rather
+        than queued behind a job the operator can see.
+        """
+        if self._working():
+            messagebox.showinfo(
+                "Measure scan path",
+                "The scanner is working. Measure once it has finished -- "
+                "this question stays open until then.",
+                parent=self._scan_path_prompt or self.root)
+            return
+        if self._no_scanner("Measure scan path", self._scan_path_prompt):
+            return
+        self._hand_over(MeasureScanPath(resolution=SCAN_PATH_DPI,
+                                        reference=self.session.reference))
+        top, self._scan_path_prompt = self._scan_path_prompt, None
+        if top is not None:
+            try:
+                top.destroy()
+            except tk.TclError:
+                pass
 
     def _calibration_missing(self, parent=None) -> bool:
         """True, having asked for one, when a scan would run uncalibrated.
@@ -7801,6 +7976,10 @@ class ScannerGui:
                 self.calibrated = bool(self.session.calibrated)
                 self._sync_calibration()
             if not event.busy:
+                if isinstance(self._running_job, MeasureScanPath):
+                    # Kept, refused or stopped, the file says which: the line
+                    # under its button is read from it again.
+                    self._sync_scan_path()
                 self._job_running = None
                 self._running_job = None
             self._set_busy(event.busy)
@@ -8351,7 +8530,7 @@ class ScannerGui:
 
     def _run_buttons(self) -> tuple:
         return (self.b_scan, self.b_prescan, self.b_roll, self.b_calibrate,
-                self.b_prev, self.b_next, self.b_fine_back, self.b_fine_fwd)
+                self.b_scan_path, self.b_prev, self.b_next, self.b_fine_back, self.b_fine_fwd)
 
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy

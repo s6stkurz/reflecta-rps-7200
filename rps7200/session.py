@@ -54,7 +54,8 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from . import contact, export, hostload, library, locks, preview, storage, tiff
+from . import (contact, export, hostload, library, locks, preview, scanpath,
+               storage, tiff)
 from .awake import KeepAwake
 from .console import DeferredInterrupt
 from .direct import (
@@ -5446,6 +5447,32 @@ class Calibrate:
     reference: str = "calibration/shading.npz"
 
 
+#: The resolution the scan-path correction is measured at. It is in element
+#: space and serves every resolution, so the cheapest one that still reads
+#: every fourth element across the sensor: 900 dpi, 1292 columns.
+SCAN_PATH_DPI = 900
+
+
+@dataclass(frozen=True)
+class MeasureScanPath:
+    """Measure the scan-path correction: one RGB pass through an EMPTY
+    transport, at the device's own exposure, kept beside the reference.
+
+    Why it exists, and what it corrects, is in `rps7200/scanpath.py`. It is
+    taken about once a month, with the film **out** -- the one job here that
+    asks for an empty transport, where a calibration asks for the film in --
+    and it needs a reference in force to be measured against. A pass that
+    does not look empty, or is not clear, is refused after the pass, in
+    words, and nothing is kept.
+    """
+
+    resolution: int = SCAN_PATH_DPI
+    #: The reference in force's file, beside which the correction is kept: the
+    #: window's own, as `Calibrate.reference` names it.
+    reference: str = "calibration/shading.npz"
+    tags: tuple[str, ...] = ()
+
+
 @dataclass(frozen=True)
 class Prescan:
     """A 300 dpi RGB framing pass over the whole transport, ~16 s."""
@@ -5649,7 +5676,7 @@ class Move:
     units: float = 0.0                       # + towards the end of the film
 
 
-Job = Calibrate | Prescan | Scan | Roll | Look | Move
+Job = Calibrate | MeasureScanPath | Prescan | Scan | Roll | Look | Move
 
 
 @dataclass(frozen=True)
@@ -7731,13 +7758,16 @@ class ScanSession:
         # that, and a stop -- or Quit's halt -- asked meanwhile was let
         # through to a whole pass.
         self._check_stop()
-        if isinstance(job, (Scan, Roll)) and not getattr(job, "dry_run", False):
+        if (isinstance(job, (Scan, Roll, MeasureScanPath))
+                and not getattr(job, "dry_run", False)):
             refused = self._reference_moved(job)
             if refused is not None:
                 return refused
             self._check_stop()
         if isinstance(job, Calibrate):
             self._calibrate(job)
+        elif isinstance(job, MeasureScanPath):
+            self._measure_scan_path(job)
         elif isinstance(job, Prescan):
             self._prescan(job)
         elif isinstance(job, Scan):
@@ -7804,6 +7834,18 @@ class ScanSession:
             if refused:
                 raise storage.DriveMissing(f"{what}: " + "; ".join(refused))
             self._room(job, what, needs)
+            return None
+        if isinstance(job, MeasureScanPath):
+            # One pass into the library, a copy of nothing into the output
+            # folder, and a small file beside the reference.
+            refused.append(storage.missing_root(Path(job.reference).parent)
+                           or "")
+            refused = [said for said in refused if said]
+            if refused:
+                raise storage.DriveMissing(f"{what}: " + "; ".join(refused))
+            self._room(job, what, scan_space(
+                pass_list(job.resolution, False), library_root=self.root,
+                out_dir=None, spool=self._spool_place()))
             return None
         place = None
         if isinstance(job, Look):
@@ -7893,6 +7935,7 @@ class ScanSession:
                 else "the look walk" if isinstance(job, Look)
                 else "the roll" if isinstance(job, Roll)
                 else "the calibration" if isinstance(job, Calibrate)
+                else "the measurement" if isinstance(job, MeasureScanPath)
                 else "this prescan" if isinstance(job, Prescan)
                 else "this scan")
         if tight:
@@ -8199,6 +8242,56 @@ class ScanSession:
         self.calibrated = (summary.get("action") in ("loaded", "calibrated")
                            and summary.get("reference", True) is not None)
         self._emit("calibrated", done=int(self.calibrated))
+
+    #: What the measuring pass is scanned as. The base exposure at scale 1 is
+    #: what a calibration's own light is read at; the film given is only the
+    #: name of the settings (`negative` is the default), as no probe is sent.
+    SCAN_PATH_FILM = "negative"
+
+    def _measure_scan_path(self, job: MeasureScanPath) -> None:
+        """One RGB pass through an empty transport, and what it says of the
+        reference. See `rps7200/scanpath.py`.
+
+        The pass is taken and filed as any other -- the real `scan()`, with
+        its raw bytes in the library, tagged `scan path` and `empty
+        transport` -- and no copy of it is written to the output folder. The
+        correction is worked out from those raw bytes and the pass's own mask,
+        offline of the device, and only a correction that passes
+        `scanpath.measure`'s refusals is kept.
+        """
+        scanner = self._scanner
+        # Before the carriage moves, and in the scanner's own words: what it
+        # has to measure against, or why it cannot -- the demo's pictures are
+        # stored film, so it answers here and the job fails as any does.
+        blocker = getattr(scanner, "scan_path_blocker", None)
+        said = blocker() if callable(blocker) else (
+            "this scanner cannot keep a scan-path correction")
+        if said:
+            raise scanpath.ScanPathRefused(said)
+        image, meta = scanner.scan(
+            resolution=job.resolution, infrared=False, fast_infrared=True,
+            film=self.SCAN_PATH_FILM, auto_exposure=False, exposure_scale=1.0,
+            shading=True, frame=None, keep_raw=True,
+            should_stop=self._stop.is_set)
+        raw_image = getattr(scanner, "last_pixels_raw", None)
+        mask = getattr(scanner, "ccd_mask", None)
+        label = f"{job.resolution} dpi RGB, empty transport"
+        seq = self._deliver("scan", label, image, meta, owed=True)
+        self._file(seq, 0, image, meta,
+                   FilmNotes(notes="scan-path measurement: empty transport, "
+                                   "no film"),
+                   tuple(job.tags) + ("gui", "scan path", "empty transport"),
+                   raw_image=raw_image, copies=False, called=label)
+        if raw_image is None or mask is None:
+            raise scanpath.ScanPathRefused(
+                "the scanner kept neither the pass's bytes nor its mask, so "
+                "there is nothing to measure from")
+        correction = scanpath.measure(
+            raw_image, mask, scanner.shading, resolution_dpi=job.resolution,
+            source=label)
+        scanner.set_scan_path(correction, Path(job.reference))
+        self._emit("log", text=f"{correction.said()}; kept beside "
+                               f"{job.reference}")
 
     def _prescan(self, job: Prescan) -> None:
         # The scanner's own meta, not a hand-built one. Substituting a short
@@ -10738,6 +10831,8 @@ def _refusal(job: Job) -> str:
     """How a refused job begins its message: what it is not doing."""
     if isinstance(job, Calibrate):
         return "not calibrating"
+    if isinstance(job, MeasureScanPath):
+        return "not measuring the scan-path correction"
     if isinstance(job, Prescan):
         return "not prescanning"
     if isinstance(job, Roll):
@@ -10895,6 +10990,10 @@ def _describe(job: Job) -> str:
         return {"measure": "calibrating (3-4 minutes)",
                 "reuse": "loading the cached reference",
                 "off": "shading off"}[job.mode]
+    if isinstance(job, MeasureScanPath):
+        return (f"measuring the scan-path correction at {job.resolution} dpi "
+                f"(about {estimate_seconds(job.resolution, False):.0f} s, "
+                "film out)")
     if isinstance(job, Prescan):
         return f"prescanning at {job.resolution} dpi (~16 s)"
     if isinstance(job, Scan):

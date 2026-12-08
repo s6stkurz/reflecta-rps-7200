@@ -1628,7 +1628,72 @@ class DirectScanner:
             f"loaded shading from {path}: {self._shading.pixels_per_line} columns, "
             f"channels {self._shading.channels}"
         )
+        # And the scan-path correction kept beside it, where there is one. Not
+        # in the cache itself (see `save_shading`), so one measured after the
+        # cache was written still reaches every session that reuses it.
+        if not self._shading.path:
+            self.attach_scan_path(path)
         return self._shading
+
+    def attach_scan_path(self, reference: str | Path) -> Any:
+        """Give the reference in force the scan-path correction kept beside
+        ``reference``. Returns it, or None where there is none to give.
+
+        A correction that cannot be read, or was measured for another sensor,
+        is said and left out: the session scans as it did before it existed
+        rather than refusing every pass over a damaged file, and the log line
+        is where that is read. See `rps7200/scanpath.py`.
+        """
+        from . import scanpath
+
+        if self._shading is None:
+            return None
+        found = scanpath.path_beside(reference)
+        if not found.exists():
+            return None
+        try:
+            correction = scanpath.load(found)
+            self._shading = scanpath.attach(self._shading, correction)
+        except (OSError, ValueError) as exc:
+            self._log(f"scan-path correction {found} not used: {exc}")
+            return None
+        if self._shading_origin is not None:
+            import hashlib
+            self._shading_origin["scan_path"] = {
+                "file": str(found),
+                "measured_utc": correction.measured_utc,
+                "sha256": hashlib.sha256(found.read_bytes()).hexdigest(),
+            }
+        self._log(f"{correction.said()} (measured {correction.measured_utc})")
+        return correction
+
+    def scan_path_blocker(self) -> str | None:
+        """Why a scan-path correction cannot be measured now, in words; None
+        where it can. Asked by the session before the carriage moves: the
+        measurement is made against the reference in force, so without one
+        there is nothing for the pass to be held to."""
+        if self._shading is None:
+            return ("there is no calibration to measure against -- calibrate "
+                    "first, with the film in")
+        return None
+
+    def set_scan_path(self, correction: Any, reference: str | Path) -> None:
+        """Put a freshly measured correction in force and keep it beside
+        ``reference``, where the next session finds it."""
+        from . import scanpath
+
+        if self._shading is None:
+            raise scanpath.ScanPathRefused("there is no reference to correct")
+        attached = scanpath.attach(self._shading.without_path(), correction)
+        saved = scanpath.save(scanpath.path_beside(reference), correction)
+        self._shading = attached
+        if self._shading_origin is not None:
+            import hashlib
+            self._shading_origin["scan_path"] = {
+                "file": str(saved),
+                "measured_utc": correction.measured_utc,
+                "sha256": hashlib.sha256(saved.read_bytes()).hexdigest(),
+            }
 
     def save_shading(self, path: str | Path) -> Path | None:
         """Write this session's reference. Returns None when there is none."""
@@ -1647,7 +1712,10 @@ class DirectScanner:
 
         try:
             # Uncompressed: `ensure_shading` writes it with the device open.
-            self._shading.save(temp, compress=False)
+            # The reduction alone: the scan-path correction lives in its own
+            # file and is attached on load, so one measured later is not
+            # shadowed by the copy a cache would hold.
+            self._shading.without_path().save(temp, compress=False)
             _sync(temp)
             _replace(temp, path)
         finally:
@@ -1988,6 +2056,11 @@ class DirectScanner:
             # `library.calibration_of` finds it wherever the library has gone.
             self._shading_origin["archive_sha256"] = hashlib.sha256(
                 result["data"]).hexdigest()
+        # The scan-path correction measured through an empty transport, kept
+        # beside the cache: this reference has the dip it corrects, as every
+        # one since 2026-12-03 has. Attached after the archive is named, and
+        # never part of the cache.
+        self.attach_scan_path(path)
         # A cache that cannot be written costs the cache, not the calibration:
         # the reference is in hand, and discarding a successful 3-4 minute
         # calibration over a full disk left every scan refused.

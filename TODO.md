@@ -246,6 +246,64 @@ screen at Tk scaling 1.33.
   divider takes; on a theme whose divider is thinner the drag test skips and
   `_restore_sashes` and the resize test are what hold.
 
+### Left open by the scan-path correction, 2026-12-06 (`fix/shading-left-band`)
+
+The correction is in `rps7200/scanpath.py` and the window's **Measure scan
+path ...** button (`docs/shading-calibration-plan.md`). Run on the scanner
+2026-12-07 through the session's own job (`ScanSession` + `MeasureScanPath`,
+the very job the button hands over, no Tk): measured R +2.6%, G +2.5%, B +2.3%
+at elements 291-295, kept beside the reference; a fresh calibration then
+picked it up by itself, and a clear-film scan at 900 dpi lost the line (hill
+step R +1.63 -> -0.01%, G +1.36 -> -0.21%, B +0.97 -> -0.45%; local contrast
+1.7-1.9% -> 0.4-0.5%). **The Tk button itself has not been pressed on the
+scanner** -- what was seen is provisional until it is (Stefan's window).
+
+- **What the clear film still shows after it.** Blue is over-corrected by
+  about 0.45% where the line was (the scan was metered at x3.8/7.6/10 and the
+  correction measured at x1: it is gain-type, but blue at 10x is the least
+  proven), and the right edge reads about 1.1% low, the film's bowl. The
+  colour-opposed deviation over columns 40-90 is ~1.0% before and after --
+  the line is nearly the same in all three colours, so that metric cannot see
+  it; use the plain profile or the local contrast.
+- **The gain guard makes the measurement a same-session job.** A new session
+  reads the scanner's gain as 0/0/0 (seen 2026-12-06 and -07, twice, with a
+  reference taken at 39/33/21 minutes or a day before; whether closing the
+  session or a power cycle does it was not separated), so `_reference_moved`
+  refuses the job until the window has calibrated in this session -- or
+  "Use it anyway", which the window offers. Red's gain also drifted 39 -> 37
+  within minutes of the empty pass and refused the next scan: nothing new, but
+  it means a measure-then-scan run wants a calibration just before the scan.
+  The stored correction carries over to that calibration.
+- **READ STATE byte 8 read 0 ("loaded") on an empty transport**, 2026-12-06
+  (`tools/check_scanner.py`, film out as Stefan said, and the pass after read
+  as empty). One observation against the "1 empty, 0 loaded" measurement in
+  CLAUDE.md; not chased.
+- **The cause is unknown.** Every reference since 2026-12-03 has the dip at
+  elements ~190-320; whether the ones before it do was not checked, and what
+  changed in the transport around then has not been found. A cause found and removed
+  makes the stored correction over-correct by ~2% until it is measured again
+  (or the file beside the reference is deleted). Nothing detects that: a guard
+  that compares a new calibration against the correction in force is not built.
+- **Entries filed before it carry no correction**, and `library.corrected`
+  reproduces what they were corrected with. Applying it to them is a decision
+  per reference -- a reference with no dip must not be given one -- and there
+  is no tool for it.
+- **Film's own shelf and bowl are not corrected** (about -2.5% over the first
+  ~45 columns, -1 to -2% at the edges, with film in). It sits on the light path
+  through the film; an empty transport cannot measure it.
+- **Infrared is not covered.** Measuring it wants an RGBI pass at an exposure
+  that keeps blue off the rail on an empty transport.
+- **A 900 dpi map leaves ~0.5% at 1800 and 3600 dpi** (its smoothing, ~44
+  elements). A map built at 3600 dpi would take longer and has not been tried.
+- **The correction does not name the library entry it was measured from**
+  (`ScanPath.source` is the pass's label): the pass is filed on the writer's
+  thread after the job, so its id is not known where the file is written. It
+  is findable by its tags `scan path` and `empty transport`.
+- **The demo cannot run the happy path.** Its pictures are stored film, so
+  the stand-in refuses (`DemoScanner.scan_path_blocker`) and the tour checks
+  the refusal. The measurement itself is tested with a synthetic sensor
+  (`tests/test_scanpath.py`, `tests/test_scanpath_job.py`).
+
 ### Found by the demo-gui-tester, 2026-09-30
 
 Left open when `fix/gui-tour-findings` was merged. Each was seen in the demo

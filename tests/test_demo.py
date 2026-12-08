@@ -3720,3 +3720,22 @@ def test_a_walk_prescan_at_the_rail_is_over_at_a_lower_exposure_until_a_look_cle
     assert any("already at the rail where it was read: prescan again to see)"
                in r for r in predicted.reasons)
     assert not found.over and found.clipped[2] == 0.0
+
+
+def test_the_demo_refuses_the_scan_path_measurement_as_a_failed_job(tmp_path):
+    """The measurement needs a pass through an empty transport, which a
+    stand-in made of stored film does not have. It says so itself, before the
+    carriage moves, and the job fails as any does: no button is greyed for it,
+    so the window's own path -- the question, the job, the failure line -- is
+    what the demo exercises."""
+    from rps7200.session import MeasureScanPath
+
+    demo = DemoScanner("no-library-here", speed=1e9)
+    events = _through_a_session(
+        demo, tmp_path, [MeasureScanPath(reference=str(tmp_path / "s.npz"))])
+    failed = [e for e in events if e.kind == "failed"]
+    assert failed and "no empty transport" in failed[0].text, \
+        [e.text for e in events]
+    assert not list((tmp_path / "demo-library").glob("*/scan.json")), \
+        "a pass was taken and filed"
+    assert not (tmp_path / "scan_path.npz").exists()
