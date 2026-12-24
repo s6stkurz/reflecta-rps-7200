@@ -14,6 +14,11 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# `tools.windowing` imports Tk at the top: a Python built without it skips
+# this file rather than breaking the collection of every other one, which is
+# what a CI runner's did.
+pytest.importorskip("tkinter")
+
 from tools import windowing  # noqa: E402
 from tools.windowing import Rect, kept, place_over  # noqa: E402
 
@@ -68,6 +73,15 @@ def test_a_window_never_goes_past_an_edge_of_the_screen():
     x, y = place_over((500, 400), parent, SCREEN, frame=(0, 30))
     assert x >= 0 and x + 500 <= SCREEN.right
     assert y >= 0 and y + 400 + 30 <= SCREEN.bottom
+
+
+def test_side_borders_are_counted_so_the_inside_lands_in_the_middle():
+    """Windows: 8 on each side and below, 31 above. A position is of the outer
+    corner, so what is inside starts 8 right of it and 31 under it."""
+    parent = Rect(100, 80, 1000, 700)
+    x, y = place_over((400, 200), parent, SCREEN, frame=(16, 39))
+    assert x + 8 + 200 == parent.centre()[0]
+    assert abs((y + (200 + 39) // 2) - parent.centre()[1]) <= 1
 
 
 def test_a_window_larger_than_the_screen_starts_at_the_screens_corner():
@@ -256,21 +270,27 @@ def test_a_window_with_a_size_is_born_in_its_parents_middle(screen_window):
     assert abs(middle_x - (root.winfo_rootx() + 450)) <= 4
 
 
-def test_a_window_covers_its_client_area_and_the_title_bar_above_it(
-        screen_window):
+@pytest.mark.parametrize("borders", [(0, 30, 0), (8, 31, 8)],
+                         ids=["title bar", "Windows"])
+def test_a_window_covers_its_client_area_and_what_is_drawn_around_it(
+        screen_window, monkeypatch, borders):
     """A position counts the title bar and a size does not, so one window is
     centred in another by what each covers, title bar and all: by the client
     areas alone it sat half a title bar low (demo-gui-tester, 2026-12-06)."""
     from tkinter import ttk
 
+    monkeypatch.setattr(windowing, "BORDERS", borders)
     root = screen_window
     area, whole = windowing.rect_of(root), windowing.framed(root)
-    bar = windowing._frame(root)[1]
-    assert whole == windowing.Rect(area.x, area.y - bar, area.w, area.h + bar)
+    side, above, below = windowing._borders(root)
+    assert above > 0 and (side > 0) == (borders[0] > 0)
+    assert whole == windowing.Rect(area.x - side, area.y - above,
+                                   area.w + 2 * side, area.h + above + below)
+    assert windowing._frame(root) == (2 * side, above + below)
     inside = ttk.Frame(root, width=50, height=50)
     inside.pack()
     root.update()
-    assert windowing.framed(inside) == windowing.rect_of(inside)  # no bar of its own
+    assert windowing.framed(inside) == windowing.rect_of(inside)  # none of its own
 
 
 def test_a_window_is_centred_in_the_one_it_came_from_by_what_each_covers(
@@ -329,8 +349,12 @@ def test_a_window_that_has_grown_past_the_screen_is_brought_back(screen_window):
     root = screen_window
     child = tk.Toplevel(root)
     width, height = 500, 400
-    child.geometry(f"{width}x{height}+{root.winfo_screenwidth() - 200}"
-                   f"+{root.winfo_screenheight() - 150}")
+    # Past both edges with its middle still on the screen, which is what a
+    # window that has grown looks like. One whose middle is off it is taken to
+    # be on a display this cannot measure and left alone; macOS pulls such a
+    # window back by itself and Windows does not.
+    child.geometry(f"{width}x{height}+{root.winfo_screenwidth() - 300}"
+                   f"+{root.winfo_screenheight() - 250}")
     root.update()
     windowing.keep_on_screen(child)
     root.update()
@@ -624,7 +648,10 @@ def test_a_window_is_measured_once_it_has_been_laid_out_not_as_it_is_built(
     assert calls == [top]                             # the loop's first moment
     soon = top.minsize()
     assert soon != before
-    assert windowing.keep_whole(top, wrapped) == soon   # what measuring at once says
+    windowing.keep_whole(top, wrapped)
+    # What measuring at once says -- read back as the window holds it, which
+    # on Windows is never under 120 wide whatever is asked.
+    assert top.minsize() == soon
     top.destroy()
 
 

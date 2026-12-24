@@ -45,6 +45,23 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
 
+      # The runner's own Python is Homebrew's, which has no `_tkinter`: every
+      # window test skipped here until a test file imported Tk at the top and
+      # stopped the whole run instead. uv's Python brings Tk with it, and is
+      # what this driver is developed on.
+      - name: A Python with Tk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "UV_PYTHON=3.13" >> "$GITHUB_ENV"
+          echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
+
+      # A Windows runner comes up at 1024x768, narrower than the contact sheet
+      # opens. The window tests ask where a popup lands inside the main window,
+      # which has no answer on a screen neither fits.
+      - name: A desktop-sized screen (Windows)
+        if: runner.os == 'Windows'
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -60,13 +77,16 @@ jobs:
 
       # A display, so the window is really built rather than skipped. The other
       # two runners have one of their own.
+      - name: A window can be opened
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python -c "import tkinter; tkinter.Tk().destroy()"
+
       - name: Tests
         timeout-minutes: 35
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s "-screen 0 1920x1080x24" ' || '' }}uv run python tasks.py test
 
       - name: Tests without tifffile
         timeout-minutes: 35
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test-no-tifffile
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s "-screen 0 1920x1080x24" ' || '' }}uv run python tasks.py test-no-tifffile
 
 # Deliberately not run here: `reconstruct` and `verify`. Both read `library/`,
 # which is gitignored and so is never in a checkout -- there would be nothing

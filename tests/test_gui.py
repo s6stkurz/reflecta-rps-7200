@@ -16468,9 +16468,10 @@ def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
     the count's one long line asked 1215 px and clipped the last button. The
     footer is packed from the bottom, ahead of the body; the count is wrapped;
     the window grows to what is asked, as far as the screen."""
+    _showing(window)        # or the sheet stays hidden on Windows and X11
     app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
     top = sheet.top
-    top.deiconify()                      # the window behind it is withdrawn
+    top.deiconify()
 
     def reachable(label):
         root.update()
@@ -17291,11 +17292,17 @@ def _showing(window, size="1180x800+70+50"):
 
 
 def _within(child, parent):
-    """The child's client area lies inside the parent's."""
+    """The child's client area lies inside the parent's.
+
+    On Linux it may start a title bar higher: the display the tests run on
+    there has no window manager, so there is no bar, and a window placed to
+    leave room for one sits that much up."""
+    slack = (windowing._frame(parent)[1]
+             if sys.platform.startswith("linux") else 0)
     return (parent.winfo_rootx() <= child.winfo_rootx()
             and child.winfo_rootx() + child.winfo_width()
             <= parent.winfo_rootx() + parent.winfo_width()
-            and parent.winfo_rooty() <= child.winfo_rooty()
+            and parent.winfo_rooty() - slack <= child.winfo_rooty()
             and child.winfo_rooty() + child.winfo_height()
             <= parent.winfo_rooty() + parent.winfo_height())
 
@@ -17386,18 +17393,24 @@ def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
         window, tmp_path, monkeypatch, count=4)
     _pump(root, 300)
     top = sheet.top
-    assert top.winfo_width() > gui._px(980)       # it did grow, or this says nothing
+    grew = top.winfo_width() > gui._px(980)
     sheet_middle = top.winfo_rootx() + top.winfo_width() // 2
     root_middle = root.winfo_rootx() + root.winfo_width() // 2
     assert abs(sheet_middle - root_middle) <= 3, (sheet_middle, root_middle)
     top.destroy()
+    if not grew:
+        # Narrow fonts: the pictures asked no more than it opened with, so the
+        # middle above says nothing about a sheet that grew.
+        pytest.skip("at this font the sheet had nothing to grow for")
 
 
 def test_a_window_follows_its_parent_to_wherever_it_is_on_the_screen(
         window, tmp_path, monkeypatch):
     """Not the middle of the screen, not where the last one was: the middle of
     the window it came from, wherever that window has been put."""
-    app, root = _showing(window, "1000x700+10+10")
+    # Clear of the screen's top, where a title bar would be off it and the
+    # question would be placed in the part that shows.
+    app, root = _showing(window, "1000x700+10+60")
     app.calibrated = False
     app.ask_to_calibrate()
     root.update()
@@ -17531,7 +17544,11 @@ def _made_as_small_as_may_be(root, top, label):
 
 def _popups(window, tmp_path, monkeypatch):
     """The shortcuts, the roll browser, the frame position window and the
-    contact sheet, each open: name -> window."""
+    contact sheet, each open: name -> window.
+
+    Over a main window that is showing: Windows and X11 keep a popup of a
+    withdrawn one hidden whatever it is told, and it then measures 1x1."""
+    _showing(window)
     app, root, sheet, _folder = _common_sheet(
         window, tmp_path, monkeypatch, count=4)
     sheet.top.deiconify()

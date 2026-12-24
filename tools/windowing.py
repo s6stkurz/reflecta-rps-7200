@@ -21,6 +21,7 @@ second-guessed: the window stays in the parent.
 
 from __future__ import annotations
 
+import sys
 import tkinter as tk
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
@@ -43,13 +44,17 @@ Label = ttk.Label | tk.Label
 #: would have been one it could not be.
 USABLE = 0.85
 
-#: What a window manager adds around a window, in pixels at 96 dpi: the title
-#: bar and borders. A position counts them and a size does not, so a window
-#: placed by its client size alone has its bottom edge that far below where it
-#: was meant to end. 28 for the title bar was measured on macOS, 30 is taken --
-#: the other platforms' are taller and were not measured -- so a window sits 2
-#: pixels above the middle of its parent there.
-FRAME = (0, 30)
+#: What a window manager adds around a window, in pixels at 96 dpi: on each
+#: side, above (the title bar) and below. A position counts them and a size
+#: does not, so a window placed by its client size alone has its bottom edge
+#: that far below where it was meant to end, and its middle right of where it
+#: was meant to be. Windows draws a resize border, most of it invisible, on
+#: three sides: 8, 31 and 8, measured 2026-12-24 on a CI runner at 96 dpi as
+#: `winfo_rootx - winfo_x` and `winfo_rooty - winfo_y`. Left out, a window
+#: opened 8 pixels right of the middle there. Elsewhere there is nothing at the
+#: sides; 28 above was measured on macOS and 30 is taken, so a window sits 2
+#: pixels above the middle of its parent there. Linux is not measured.
+BORDERS = (8, 31, 8) if sys.platform == "win32" else (0, 30, 0)
 
 
 class Rect(NamedTuple):
@@ -96,7 +101,7 @@ def place_over(size: tuple[int, int], parent: Rect | None, screen: Rect,
     """Where the top left corner of a window of `size` goes.
 
     In the middle of `parent`, and wholly on `screen`. `frame` is what the
-    window manager adds around `size` (`FRAME`). With no parent -- or one that
+    window manager adds to `size` (`_frame`). With no parent -- or one that
     has no size to speak of, which is how a window that is not on screen
     reads -- the middle of the screen.
 
@@ -144,28 +149,36 @@ def screen_of(widget: tk.Misc) -> Rect:
     return Rect(0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight())
 
 
-def _frame(widget: tk.Misc) -> tuple[int, int]:
-    """`FRAME` at this display's scaling."""
+def _borders(widget: tk.Misc) -> tuple[int, int, int]:
+    """`BORDERS` at this display's scaling: each side, above, below."""
     try:
         factor = float(widget.tk.call("tk", "scaling")) / (96 / 72)
     except (tk.TclError, ValueError):
         factor = 1.0
-    return round(FRAME[0] * factor), round(FRAME[1] * factor)
+    side, above, below = (round(edge * factor) for edge in BORDERS)
+    return side, above, below
+
+
+def _frame(widget: tk.Misc) -> tuple[int, int]:
+    """What the window manager adds to a window's width and to its height."""
+    side, above, below = _borders(widget)
+    return 2 * side, above + below
 
 
 def framed(window: tk.Misc) -> Rect:
-    """What a window covers on the screen: its client area and the title bar
-    above it.
+    """What a window covers on the screen: its client area, the title bar
+    above it and the borders around it.
 
-    A position counts the title bar and a size does not (`FRAME`), so a window
-    is centred in another by their frames, not by what lies under the title
-    bar: by the client areas alone it sat half a title bar -- 14 pixels -- low.
-    A widget that is not a window of its own has none above it."""
+    A position counts them and a size does not (`BORDERS`), so a window is
+    centred in another by their frames, not by what lies under the title bar:
+    by the client areas alone it sat half a title bar -- 14 pixels -- low.
+    A widget that is not a window of its own has none around it."""
     area = rect_of(window)
     if window.winfo_toplevel() is not window:
         return area
-    bar = _frame(window)[1]
-    return Rect(area.x, area.y - bar, area.w, area.h + bar)
+    side, above, below = _borders(window)
+    return Rect(area.x - side, area.y - above,
+                area.w + 2 * side, area.h + above + below)
 
 
 def _on_screen(widget: tk.Misc) -> bool:
