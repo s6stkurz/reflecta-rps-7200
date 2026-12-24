@@ -1409,7 +1409,7 @@ before proposing it again.
 ## Development
 
 ```sh
-make all          # fix + lint + type + tests, before committing
+make all          # fix + lint + type + every test (about 40 minutes)
 make test         # pytest with coverage
 make test-all     # both TIFF paths: tifffile present and absent
 make fix          # safe autofixes only
@@ -1423,6 +1423,10 @@ make verify       # the library's checksums and completeness
 `make format` reformats every file and is deliberately **not** part of `make all`: this
 source is hand-wrapped, and a wholesale reformat rewrites thousands of lines and buries
 the real change.
+
+Before committing: `make fix lint type`, then the test files that cover what changed
+(`uv run pytest tests/test_<name>.py`). The whole suite is left to CI, and to `make all`
+for a change that reaches across many modules.
 
 The suite runs with no scanner on the bus — `addopts = -m 'not hardware'` deselects the
 nine tests in `tests/test_hardware.py`, which open the device and send nothing but INQUIRY

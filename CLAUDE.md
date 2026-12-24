@@ -6,7 +6,8 @@ below are load-bearing: each exists because breaking it cost real time.
 ## Commands
 
 ```bash
-make all          # fix + lint + type + tests (run before committing)
+make fix lint type  # seconds; before every commit, with the tests below
+make all          # fix + lint + type + every test, about 40 min (see Testing)
 make test         # pytest only, with coverage
 make test-all     # both TIFF paths: tifffile present and absent
 make lint         # ruff check
@@ -86,11 +87,32 @@ megapixels -- swapped where `rps7200.demo` reads it, so nothing else sees it;
 a test of the sizing itself is marked `real_pass_shapes`, and one whose
 stored pictures have real widths sets rows with `pass_shapes`.
 
+### After a change: the tests for what changed, not the whole suite
+
+**Run `make fix lint type`, then only the test files that cover what you
+touched** (Stefan's call, 2026-12-24). The whole suite is about 4,200 tests and
+took 40 minutes on his Mac. Cover the module's own `tests/test_<name>.py` and
+every other file that imports or drives what changed -- grep `tests/` for the
+names:
+
+```bash
+make fix lint type
+uv run pytest tests/test_scanpath.py tests/test_scanpath_job.py -q
+```
+
+`make all` runs only when Stefan asks for it, or for a big change that reaches
+across many modules; when in doubt, ask him. Say which test files ran, and
+that the whole suite did not.
+
+CI runs the whole suite on every push, on all three platforms, so look at
+`gh run list` after pushing: that is where a break outside the files you chose
+shows up.
+
 ### The last step of a big change to the window: the demo-gui-tester agent
 
 **Run the `demo-gui-tester` agent only when something big changes in the
 GUI** -- a new window or panel, a reworked flow, a change to what the window
-shows or how it draws a picture. Not for every change: `make all` is the
+shows or how it draws a picture. Not for every change: the tests above are the
 check for everything else, a small addition to the window included (Stefan's
 call, 2026-12-06). When in doubt, say what changed in the window and let him
 say whether the tour is worth its two minutes.
@@ -101,7 +123,7 @@ shows: bit-true to its stored source, no band at an edge, fit and zoom
 showing the same pass, and no more at the rail than the source had. It
 reports WORKS, WORKS WITH WARNINGS or BROKEN.
 
-**Last means last, when it is run.** It runs after `make all`, after
+**Last means last, when it is run.** It runs after the tests, after
 `reconstruct` and the comparison files, and after the docs are written.
 Nothing is edited after it. If its report leads to any change at all (a fix,
 a test, a comment), the change is not finished, and the agent runs again once
