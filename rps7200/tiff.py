@@ -50,6 +50,7 @@ _RESOLUTION_UNIT = 296
 _RESOLUTION_UNIT_NONE = 1
 _RESOLUTION_UNIT_INCH = 2
 _SOFTWARE = 305
+_IMAGE_DESCRIPTION = 270
 _EXTRA_SAMPLES = 338
 _SAMPLE_FORMAT = 339
 # Only named so the reader can refuse a tiled file by name instead of dying on a
@@ -102,6 +103,7 @@ def write(
     resolution: int | None = None,
     software: str = _SOFTWARE_NAME,
     compress: bool = True,
+    description: str | None = None,
 ) -> None:
     """Write ``image`` as a TIFF, losslessly compressed where possible.
 
@@ -120,6 +122,10 @@ def write(
 
     ``compress=False`` restores byte-for-byte what this wrote before
     compression existed, which is what to reach for when debugging interop.
+
+    ``description`` becomes the file's one ImageDescription (tag 270), one
+    ASCII line -- a delivered file's `light.light_line`. Without it the file
+    is what it has always been.
     """
     if image.ndim == 2:
         image = image[:, :, None]
@@ -156,6 +162,11 @@ def write(
         # Otherwise the Software tag says "tifffile.py" or "rps7200" depending
         # on what happened to be installed when the scan was written.
         kwargs["software"] = software
+        if description:
+            kwargs["description"] = description
+            # Or tifffile writes a second ImageDescription of its own, holding
+            # the array's shape, which nothing here needs to read it back.
+            kwargs["metadata"] = None
         # Hand a single-channel image over as (H, W), not (H, W, 1). tifffile
         # records the array's own shape so it can round-trip it exactly, so a
         # trailing length-1 axis comes back on every read -- and a consumer
@@ -167,11 +178,12 @@ def write(
         return
 
     with open(path, "wb") as fh:
-        _write_builtin(fh, image, resolution, software)
+        _write_builtin(fh, image, resolution, software, description)
 
 
 def _write_builtin(
-    fh: BinaryIO, image: np.ndarray, resolution: int | None, software: str
+    fh: BinaryIO, image: np.ndarray, resolution: int | None, software: str,
+    description: str | None = None,
 ) -> None:
     height, width, channels = image.shape
     bits = 8 if image.dtype == np.uint8 else 16
@@ -254,6 +266,8 @@ def _write_builtin(
     add(_RESOLUTION_UNIT, _SHORT, [_RESOLUTION_UNIT_INCH if resolution
                                    else _RESOLUTION_UNIT_NONE])
     add(_SOFTWARE, _ASCII, software.encode() + b"\x00")
+    if description:
+        add(_IMAGE_DESCRIPTION, _ASCII, description.encode("ascii") + b"\x00")
     if channels > 3:
         # 0 = unspecified: the IR plane is data, not alpha, so nothing should
         # try to composite with it.

@@ -91,7 +91,9 @@ def test_everything_a_pass_says_about_itself_reaches_its_entry(monkeypatch,
     """`test_library` checks this over a meta typed by hand, which can only
     keep up with `scan()` by someone remembering to. This one is `scan()`'s
     own: every key it returns is in the record, under `scan`, `extra` or the
-    section `library.save` gives it, with the value it had."""
+    section `library.save` gives it, with the value it had -- except those
+    `library._DERIVED` names, which are worked out again from the record and
+    are in none of them."""
     scanner, _ = _calibrated(monkeypatch)
     _, meta = scanner.scan(resolution=300, infrared=False, keep_raw=True)
     entry = library.save(scanner.last_pixels_raw, meta, root=tmp_path,
@@ -106,6 +108,9 @@ def test_everything_a_pass_says_about_itself_reaches_its_entry(monkeypatch,
               "metering": record["metering"],
               "registration": record["registration"]}
     for key, value in meta.items():
+        if key in library._DERIVED:
+            assert key not in record and key not in record["extra"], key
+            continue
         if key in library.SCAN_FIELDS:
             got = record["scan"][key]
         elif key in placed:

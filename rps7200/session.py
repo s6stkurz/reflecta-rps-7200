@@ -84,6 +84,7 @@ from .framing import (
     units_of,
 )
 from .library import FilmNotes
+from .light import light_line
 from .merge import merge_infrared
 from .mono import MONO_CHANNEL, infrared_left_out, to_monochrome, wants_mono
 from .protocol import (
@@ -6514,6 +6515,12 @@ class FrameWriter:
                 unwritten += [(str(p), f"its one-channel copy could not be "
                                        f"made: {exc}") for p in paths]
                 paths = []
+        # What every copy says of the light its pass got (`light`), for the
+        # channel a one-channel copy is made from.
+        line = light_line(
+            (job["meta"] or {}).get("light"),
+            (job.get("mono_channel") or MONO_CHANNEL)
+            if job.get("mono") else None)
         for path in paths:
             # Each copy on its own: one that cannot be written -- a missing
             # drive, a full disk -- says so and does not stop the others.
@@ -6534,7 +6541,8 @@ class FrameWriter:
                 note = export.write(str(path), delivered, resolution=job["dpi"],
                                     quality=job.get("quality")
                                     or export.DEFAULT_QUALITY,
-                                    compress=copy_compress)
+                                    compress=copy_compress,
+                                    description=line)
             except Exception as exc:                     # noqa: BLE001
                 unwritten.append((str(path), str(exc)))
                 continue

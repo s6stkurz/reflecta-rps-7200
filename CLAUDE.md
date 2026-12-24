@@ -1392,8 +1392,11 @@ it yet:
   the scanner at all; slides and black and white; 3600 dpi and up, where what a
   dense frame's lower exposure costs in noise (+2-3% on average, 9% in the
   worst frame and channel, at 600 dpi) has not been measured.
-- The delivered TIFFs carry no exposure, in the pixels or in a tag: it is in
-  `roll.json` and the library entries.
+- The delivered TIFFs carry no exposure: it is in `roll.json` and the library
+  entries. They do carry the **light** each frame got, in ImageDescription
+  (`rps7200/light.py`: exposure, the reference and the correction's dimming in
+  one number a channel), which NegPy reads -- so what `light` means is fixed,
+  and a different quantity gets a different word.
 
 ## Never commit
 

@@ -77,6 +77,7 @@ from .direct import (
 from .direction import encode_index
 from .export import to_8bit
 from .framing import FULL_FRAME, device_shape, dpi_of_width
+from .light import light_of_pass
 from .protocol import (
     BACKLASH_UNITS,
     CHANNEL_ORDER,
@@ -835,11 +836,21 @@ class DemoScanner:
             # As `scan` records a record handed in, marked for the reason it
             # marks one: the stand-in's pass is not film.
             meta["metering"] = dict(metering, simulated=True)
+        self._says_light(meta, infrared=False)
         self.last_scan_meta = dict(meta)
         return image, ScanParameters(
             width=meta["width"], lines=meta["height"],
             bytes_per_line=meta["bytes_per_line"], filter_offset1=0,
             filter_offset2=0, available_lines=0)
+
+    def _says_light(self, meta: dict[str, Any], infrared: bool) -> None:
+        """This pass's light, worked out as the driver works it out, from what
+        this pass was fed: its reference and its correction's report. A stored
+        picture corrected when it was kept has neither, and says none."""
+        meta["light"] = light_of_pass(
+            self._capture["reference"], meta.get("exposure_scale"),
+            meta.get("shading"), infrared=infrared, gain=meta.get("gain"),
+            metering=meta.get("metering"))
 
     def _read_as_carriage(self, raw: np.ndarray, passes: int, keep_raw: bool
                           ) -> tuple[np.ndarray, dict[str, Any]]:
@@ -990,6 +1001,7 @@ class DemoScanner:
             # Metered by the caller -- the roll -- as the driver's `scan`
             # takes it, and marked for the same reason.
             meta["metering"] = dict(metering, simulated=True)
+        self._says_light(meta, infrared=infrared)
         self.last_scan_meta = dict(meta)
         return image, meta
 

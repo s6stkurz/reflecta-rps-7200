@@ -374,7 +374,8 @@ def _write_jpeg(path: Path, image: np.ndarray, quality: int,
 
 
 def _write_infrared(path: Path, image: np.ndarray, resolution: int | None,
-                    kept_in: str = "the library entry") -> str:
+                    kept_in: str = "the library entry",
+                    description: str | None = None) -> str:
     """The plane the JPEG could not take, in the container NegPy reads it from.
 
     Written *after* the JPEG and never allowed to raise, which is the same line
@@ -395,7 +396,8 @@ def _write_infrared(path: Path, image: np.ndarray, resolution: int | None,
     channels = image.shape[2]
     try:
         _whole(companion, lambda temp: dng.write(
-            temp, image[:, :, :dng.CHANNELS], resolution=resolution))
+            temp, image[:, :, :dng.CHANNELS], resolution=resolution,
+            description=description))
     except Exception as exc:                             # noqa: BLE001
         lost = (f"infrared does not fit in a JPEG and {companion.name} could "
                 f"not be written ({exc})")
@@ -414,6 +416,7 @@ def write(
     quality: int = DEFAULT_QUALITY,
     compress: bool = True,
     kept_in: str = "the library entry",
+    description: str | None = None,
 ) -> str:
     """Write one delivered file, in the format its name asks for.
 
@@ -437,6 +440,10 @@ def write(
     ``compress=False`` writes a TIFF plain, for a caller writing with the
     scanner open and idle -- where deflate is the heavy local work CLAUDE.md
     names as preceding a wedge. It is the caller's to know; this cannot.
+
+    ``description`` is the file's ImageDescription, the `light.light_line` of
+    the picture: in the TIFF, in the DNG beside a JPEG, and in the TIFF written
+    instead of a JPEG without Pillow. The JPEG itself carries none.
     """
     path = Path(path)
     fmt = format_of(path)
@@ -447,13 +454,15 @@ def write(
         except ImportError:
             path = path.with_suffix(SUFFIXES["tiff"])
             _whole(path, lambda temp: tiff.write(
-                str(temp), image, resolution=resolution, compress=compress))
+                str(temp), image, resolution=resolution, compress=compress,
+                description=description))
             return (f"Pillow is not installed, so this was written as "
                     f"{path.name} instead. `uv sync --extra jpeg` adds it.")
         # Named from the picture's own name, never the temporary one it was
         # written under.
-        return _write_infrared(path, image, resolution, kept_in)
+        return _write_infrared(path, image, resolution, kept_in, description)
     _whole(path, lambda temp: tiff.write(str(temp), image,
                                          resolution=resolution,
-                                         compress=compress))
+                                         compress=compress,
+                                         description=description))
     return ""
