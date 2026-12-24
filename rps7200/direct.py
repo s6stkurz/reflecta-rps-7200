@@ -153,6 +153,7 @@ from .protocol import (
     supports_infrared,
 )
 from .direction import ReadDirection, read_direction
+from .light import light_of_pass
 from .shading import ShadingReference, apply_shading, calculate_shading
 from .usb_transport import CheckCondition, NoDataYet, Transport, UsbError
 
@@ -5874,6 +5875,14 @@ class DirectScanner:
             # a commanded exposure looks like -- and `signature` then took
             # an outcome of metering for the request.
             meta["metering"] = metering
+        # What the delivered files say of the light this pass got (`light`):
+        # worked out here, where the reference and the correction's report are
+        # at hand, and for this pass -- a slide's merged picture carries its
+        # RGB pass's record, and so its light. Never filed (`library.save`).
+        meta["light"] = light_of_pass(
+            self._shading, meta["exposure_scale"], shading_report,
+            infrared=infrared, gain=settings.gain,
+            metering=meta.get("metering"))
         # A pass only debug filing keeps -- a metering probe, a verification
         # prescan -- says what it was for, where nothing else would: filed
         # tagged `debug` and nothing more, it could not be told from any other

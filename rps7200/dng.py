@@ -57,6 +57,7 @@ _IMAGE_LENGTH = 257
 _BITS_PER_SAMPLE = 258
 _COMPRESSION = 259
 _PHOTOMETRIC = 262
+_IMAGE_DESCRIPTION = 270
 _MAKE = 271
 _MODEL = 272
 _STRIP_OFFSETS = 273
@@ -121,6 +122,7 @@ def write(
     image: np.ndarray,
     resolution: int | None = None,
     software: str = _SOFTWARE_NAME,
+    description: str | None = None,
 ) -> None:
     """Write ``image`` as an uncompressed LinearRaw DNG.
 
@@ -135,6 +137,11 @@ def write(
     array stays 8-bit rather than being stretched into 16, because the reader
     scales by the dtype's own maximum and inventing precision here would only
     make the file bigger.
+
+    ``description`` becomes ImageDescription (tag 270), one ASCII line -- the
+    delivered file's `light.light_line`. ImageDescription alone: no
+    ExposureTime and no FNumber, which would have NegPy take this for a
+    camera's file.
     """
     image = np.asarray(image)
     if image.ndim != 3 or image.shape[2] != CHANNELS:
@@ -148,11 +155,12 @@ def write(
         raise ValueError(f"cannot write an empty image, shape {image.shape}")
 
     with open(path, "wb") as fh:
-        _write(fh, image, resolution, software)
+        _write(fh, image, resolution, software, description)
 
 
 def _write(
-    fh: BinaryIO, image: np.ndarray, resolution: int | None, software: str
+    fh: BinaryIO, image: np.ndarray, resolution: int | None, software: str,
+    description: str | None = None,
 ) -> None:
     height, width, channels = image.shape
     bits = 8 if image.dtype == np.uint8 else 16
@@ -224,6 +232,8 @@ def _write(
     add(_PLANAR_CONFIG, _SHORT, [_PLANAR_CONTIG])
     add(_RESOLUTION_UNIT, _SHORT, [_RESOLUTION_UNIT_INCH])
     add(_SOFTWARE, _ASCII, software.encode() + b"\x00")
+    if description:
+        add(_IMAGE_DESCRIPTION, _ASCII, description.encode("ascii") + b"\x00")
     # Three, not one. A LinearRaw page implies a single colour sample, so every
     # plane past the first is "extra" -- which is how tifffile writes it and
     # therefore what NegPy's reader has seen. An RGB TIFF of the same array

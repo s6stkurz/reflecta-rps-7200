@@ -73,6 +73,7 @@ from .direct import (
     raw_bytes_disagree,
     spooled_for,
 )
+from .light import light_of_pass
 from .merge import Registration, lay_on, merge_infrared
 from .protocol import ScanReadError
 from .shading import ShadingReference, apply_shading, calculate_shading
@@ -327,6 +328,11 @@ _RECORDED = frozenset(SCAN_FIELDS) | {
     "exposure", "gain", "offset", "metering", "registration", "shading",
     "shading_skipped",
 }
+
+#: Keys of a pass's meta that are not filed at all: worked out from what the
+#: record holds already, and worked out again by whoever corrects it, with
+#: today's correction (`correct`).
+_DERIVED = frozenset({"light"})
 
 
 def _describe_inquiry(inquiry: Any) -> dict[str, Any] | None:
@@ -595,7 +601,8 @@ def save(
         # ratios, a roll frame's index and position, the demo's own flag, the
         # commands a pass was sent -- vanished at filing: a bracket could not
         # be re-merged, nor a demo entry told from a real one.
-        "extra": {k: v for k, v in meta.items() if k not in _RECORDED},
+        "extra": {k: v for k, v in meta.items()
+                  if k not in _RECORDED and k not in _DERIVED},
         # Which scanner, as it described itself. Every caller handed it over
         # and it was ignored.
         "device": _describe_inquiry(inquiry),
@@ -1658,9 +1665,17 @@ def correct(image: np.ndarray, record: dict[str, Any]
         # left quarter -- banding and a colour ramp -- and called it applied.
         record["corrected"] = "no mask"
         return image, record
+    infrared = image.shape[2] > 3
     image, report = apply_shading(image, record["reference"], record["ccd_mask"])
     record["corrected"] = "applied"
     record["shading_report"] = report
+    # The light of the picture just made (`light`), for its delivered files.
+    # A slide's merged picture keeps this, its RGB pass's (`with_infrared`).
+    record["light"] = light_of_pass(
+        record["reference"], (record.get("scan") or {}).get("exposure_scale"),
+        report, infrared=infrared,
+        gain=(record.get("device_settings") or {}).get("gain"),
+        metering=record.get("metering"))
     return image, record
 
 

@@ -85,6 +85,7 @@ from rps7200.framing import (                              # noqa: E402
 )
 from tools import frame_edges, windowing                  # noqa: E402
 from rps7200.library import FilmNotes                     # noqa: E402
+from rps7200.light import light_line                      # noqa: E402
 from rps7200.mono import (                                 # noqa: E402
     MONO_AVERAGE,
     MONO_CHANNEL,
@@ -9551,8 +9552,13 @@ class ScannerGui:
             # the editor's default.
             dpi = ((entry_record.get("scan") or {}).get("resolution_dpi")
                    or (result.meta or {}).get("resolution_dpi"))
-            note = export.write(path, full, quality=quality,
-                                resolution=int(dpi) if dpi else None)
+            note = export.write(
+                path, full, quality=quality,
+                resolution=int(dpi) if dpi else None,
+                # The light of this correction, not of the day it was scanned.
+                # Not on the reduced copy below, which says nothing of it.
+                description=light_line(entry_record.get("light"),
+                                       mono_channel if mono else None))
             how = entry_record.get("corrected")
             return (f"{Path(path).name} at full resolution"
                     + (f", turned {result.rotation}\u00b0"

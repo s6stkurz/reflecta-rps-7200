@@ -1124,6 +1124,28 @@ depth; it is uncompressed, because the writer only deflates float data. A TIFF c
 the plane in-band and needs none. A one-channel delivery of an RGBI pass has no room for
 it either, and says it was left out.
 
+**Each file says how much light its scan got**, in one line of its ImageDescription, for a
+program that opens only the delivered file and wants to know how many stops apart two
+frames are:
+
+| File | Line |
+|---|---|
+| colour | `rps7200 scan: light R 2.7819 G 5.7032 B 7.3309` |
+| colour, a pass with infrared | `rps7200 scan: light R 2.1170 G 4.9245 B -` |
+| one channel | `rps7200 scan: light 5.9110` |
+
+`light` is what an empty transport would read in this file, as a multiple of full scale:
+the calibration's reading of each channel, times the pass's exposure and the dimming its
+correction applied, and for blue its gain (`rps7200/light.py`). `log2` of one frame's
+`light` over another's is how many stops more light the first got. A pass with infrared
+says no blue, which does not follow its exposure there; a slide scanned from the window
+takes its colour, and so a blue, from its RGB pass. A one-channel file says its channel's,
+or the mean of the three for the average. A file that is not shading-corrected, a reduced
+preview, and one with a value missing carry no line, and a JPEG carries none -- the DNG
+beside it does. **Red can read about 0.1 stop under its line:** the scanner changes red's
+gain on its own, and the line does not follow it. Files already delivered are never
+changed; exporting a scan again from the library gives it the line.
+
 The fourth channel is tagged `ExtraSamples = unspecified`, which is what makes the IR
 plane survive a round trip through readers that would otherwise treat it as alpha.
 `rolls/` output is always TIFF.

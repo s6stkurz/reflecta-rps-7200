@@ -43,6 +43,7 @@ from rps7200.mono import (
     to_monochrome,
 )
 from rps7200.library import FilmNotes
+from rps7200.light import light_line
 from rps7200.session import (
     HeldOpen,
     debug_filing_into,
@@ -213,8 +214,11 @@ def keep_undelivered(out: Path, picture, meta: dict,
                 rescued = export.claim(folder / name, sidecars=(".json",))
                 # Nothing else keeps the pass, so a DNG that fails is not
                 # promised to a library entry.
-                note = export.write(rescued, picture, resolution=args.dpi,
-                                    quality=args.quality, kept_in="")
+                note = export.write(
+                    rescued, picture, resolution=args.dpi,
+                    quality=args.quality, kept_in="",
+                    description=light_line(meta.get("light"),
+                                           meta.get("mono_channel")))
                 break
             except Exception:                             # noqa: BLE001
                 if rescued is not None:
@@ -728,8 +732,11 @@ def _main(locked: contextlib.ExitStack) -> int:
             # Its own folder at most, never the ones above it: checked
             # before the scan, and gone since if it is not there now.
             storage.make_root(out.parent)
-            note = export.write(out, delivered, resolution=args.dpi,
-                                quality=args.quality, kept_in=kept_in)
+            note = export.write(
+                out, delivered, resolution=args.dpi, quality=args.quality,
+                kept_in=kept_in,
+                description=light_line(meta.get("light"),
+                                       meta.get("mono_channel")))
             written = True
             if args.mono:
                 note = "; ".join(filter(None, (
