@@ -704,7 +704,10 @@ def test_the_smallest_size_is_never_more_than_the_screen_holds(screen_window):
 
     root = screen_window
     top = tk.Toplevel(root)
-    ttk.Frame(top, width=99999, height=99999).pack()
+    # Far past any screen and inside what X11 can make: asked for 99999 with
+    # no window manager to hold it back, the X server refused and Tk ended the
+    # whole test run without a word.
+    ttk.Frame(top, width=9999, height=9999).pack()
     width, height = windowing.keep_whole(top)
     assert width <= root.winfo_screenwidth() and height <= root.winfo_screenheight()
     top.destroy()

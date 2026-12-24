@@ -657,10 +657,17 @@ rules live; its arithmetic is plain functions on rectangles
   long caption was cut off. The caption's height is part of the picture's
   pane's least, and the window's smallest follows it (`_notes_changed`); the
   pane itself is held by `PaneLimits` when its contents ask for another size.
-- **Measured on macOS only**, a 1440 x 900 screen at Tk scaling 1.33. The
-  figures above (774, 335, the minimum sizes) are that display's; the rules
-  are content-based so they move with another, and are untried on Windows and
-  Linux (TODO.md).
+- **Windows draws a border on three sides** that a position counts and a size
+  does not: 8, 31 and 8 pixels at 96 dpi (`windowing.BORDERS`, measured on a
+  CI runner). Counting only the title bar put every window 8 pixels right of
+  the middle. A popup of a withdrawn window stays hidden there and on X11,
+  where macOS shows it, so a test that measures one shows the main window
+  first (`_showing`).
+- **Sizes are measured on macOS only**, a 1440 x 900 screen at Tk scaling
+  1.33. The figures above (774, 335, the minimum sizes) are that display's;
+  the rules are content-based so they move with another. Windows and Linux are
+  tried by CI, on a 1920 x 1080 virtual screen with nobody looking, not on a
+  desktop (TODO.md).
 
 ## Measuring
 
