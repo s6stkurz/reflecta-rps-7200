@@ -62,6 +62,16 @@ jobs:
         if: runner.os == 'Windows'
         run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
 
+      # The macOS runner comes up at 1024x768 too. This may not take: the tests
+      # that need a desktop-sized screen then skip and say why.
+      - name: A desktop-sized screen (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          brew install displayplacer
+          id=$(displayplacer list | awk '/Persistent screen id/{print $4; exit}')
+          displayplacer "id:$id res:1920x1080"
+
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
@@ -78,7 +88,7 @@ jobs:
       # A display, so the window is really built rather than skipped. The other
       # two runners have one of their own.
       - name: A window can be opened
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python -c "import tkinter; tkinter.Tk().destroy()"
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python -c "import tkinter; r = tkinter.Tk(); print('screen', r.winfo_screenwidth(), r.winfo_screenheight(), 'Tk', r.tk.call('info', 'patchlevel')); r.destroy()"
 
       - name: Tests
         timeout-minutes: 35

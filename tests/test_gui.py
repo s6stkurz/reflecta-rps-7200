@@ -1446,6 +1446,18 @@ def window(tmp_path):
 
 
 @pytest.fixture
+def desktop(window):
+    """Skip where the screen cannot hold the main window at its least size with
+    room around it: nothing about where a popup lands inside it, or how far a
+    pane can be dragged, can then be asked. A CI runner's macOS display comes
+    up at 1024x768; the workflow asks for more and may not get it."""
+    root = window[1]
+    width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+    if width < 1280 or height < 800:
+        pytest.skip(f"a {width}x{height} screen is smaller than a desktop's")
+
+
+@pytest.fixture
 def stored_with_raw(tmp_path):
     """A stored pass with its raw bytes, reference and mask behind it, in the
     folder the `window` fixture's stand-in draws its pictures from: so a test
@@ -16460,6 +16472,7 @@ def test_the_marks_are_in_the_captions_words():
     assert gui.marks_said([V(False, False)]) == "none over or thin"
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
         window, tmp_path, monkeypatch):
     """The tour of 2026-12-04: with "meter all frames the same" on, the sheet
@@ -17312,6 +17325,7 @@ def _where(top):
             top.winfo_width(), top.winfo_height())
 
 
+@pytest.mark.usefixtures("desktop")
 def test_every_window_the_program_opens_is_inside_the_one_it_came_from(
         window, tmp_path, monkeypatch):
     """Stefan, 2026-12-05: the calibration question "opens somewhere weird",
@@ -17383,6 +17397,7 @@ def test_every_window_the_program_opens_is_inside_the_one_it_came_from(
         copying.destroy()
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
         window, tmp_path, monkeypatch):
     """It was opened 980 wide in the middle, and then grew to what its pictures
@@ -17404,6 +17419,7 @@ def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
         pytest.skip("at this font the sheet had nothing to grow for")
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_window_follows_its_parent_to_wherever_it_is_on_the_screen(
         window, tmp_path, monkeypatch):
     """Not the middle of the screen, not where the last one was: the middle of
@@ -17586,6 +17602,7 @@ def test_a_popup_made_as_small_as_it_may_be_loses_no_control(
         top.destroy()
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_sheet_widens_for_a_caption_that_grows_after_it_was_measured(
         window, tmp_path, monkeypatch):
     """The frame reader answers after the sheet has said how narrow it may be.
@@ -17794,6 +17811,7 @@ def _heights(pane):
     return [pane.nametowidget(name).winfo_height() for name in pane.panes()]
 
 
+@pytest.mark.usefixtures("desktop")
 def test_no_pane_of_the_main_window_can_be_dragged_to_nothing(window):
     """Stefan, 2026-12-05: "the windows in the whole window can be ... made so
     small that you cannot see them". A divider dragged to either end leaves
@@ -17820,6 +17838,7 @@ def test_no_pane_of_the_main_window_can_be_dragged_to_nothing(window):
     assert all(h >= m for h, m in zip(heights, least)), (heights, least)
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_main_window_has_a_smallest_size_its_panes_fit_in(window):
     app, root = _opened(window)
     width, height = root.minsize()
@@ -17843,6 +17862,7 @@ def test_the_main_window_has_a_smallest_size_its_panes_fit_in(window):
     assert app._preview_notes.winfo_height() >= app._preview_notes.winfo_reqheight()
 
 
+@pytest.mark.usefixtures("desktop")
 def test_dividers_restored_from_the_settings_are_held_to_the_least_too(window):
     app, root = _opened(window)
     app.remembered["window"] = {"outer": [0], "right": [0, 1]}
@@ -17871,6 +17891,7 @@ def test_the_control_column_is_as_wide_as_its_controls_ask(window):
     assert _cut_off(app._outer.nametowidget(app._outer.panes()[0])) == []
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_main_window_shrunk_by_the_window_manager_keeps_its_panes(window):
     """A window made smaller shared its loss out by weight, down to nothing;
     each pane is held to its least as the window is resized, not only when a
@@ -17913,6 +17934,7 @@ def _caption_whole(app):
     assert _cut_off(app._preview_notes) == []
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_long_caption_wraps_beside_the_readout_and_is_not_cut_off(window):
     """The readout sits at the right of the caption's line and, with nothing to
     wrap, took the caption's place from the right: the end of every long one
