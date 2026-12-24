@@ -17586,6 +17586,28 @@ def test_a_popup_made_as_small_as_it_may_be_loses_no_control(
         top.destroy()
 
 
+def test_the_sheet_widens_for_a_caption_that_grows_after_it_was_measured(
+        window, tmp_path, monkeypatch):
+    """The frame reader answers after the sheet has said how narrow it may be.
+    A caption longer than its picture then widens the grid, which the canvas
+    holds at its own width, so nothing heard of it and the last column was cut
+    short: "-17.8 units (measured)" in 71 pixels of 122 (CI, Windows,
+    2026-12-24, where the reader was slower than the test)."""
+    _showing(window)
+    app, root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    sheet.top.deiconify()
+    _pump(root, 300)
+    monkeypatch.setitem(
+        type(sheet).take_readings.__globals__, "frame_caption",
+        lambda *a, **k: ("a caption wider than the picture it is under", "WARN"))
+    numbers = [r.number for r in sheet.frames]
+    sheet.take_readings({n: 17.0 for n in numbers},
+                        {n: {"source": "measured"} for n in numbers})
+    assert _made_as_small_as_may_be(root, sheet.top, "contact sheet") == []
+    sheet.top.destroy()
+
+
 def test_every_popup_opens_at_least_as_large_as_it_may_be_made(
         window, tmp_path, monkeypatch):
     app, root, sheet, shown = _popups(window, tmp_path, monkeypatch)

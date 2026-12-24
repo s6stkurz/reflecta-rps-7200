@@ -15418,6 +15418,7 @@ class _FrameAdjuster:
                                              "reason": "you set this one"}
         self._refresh()
         self.sheet._refresh_caption(self.number)
+        self.sheet._widen()
 
     def _step(self, direction: int) -> None:
         """One step. Drag is coarse; this is how a frame is landed.
@@ -16535,7 +16536,7 @@ class _ContactSheet:
         self.canvas.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
-        grid = ttk.Frame(self.canvas, padding=4)
+        grid = self._grid = ttk.Frame(self.canvas, padding=4)
         window = self.canvas.create_window((0, 0), window=grid, anchor="nw")
         grid.bind("<Configure>", lambda _e: self.canvas.configure(
             scrollregion=self.canvas.bbox("all")))
@@ -16948,6 +16949,18 @@ class _ContactSheet:
         self.redraw_now()
         self._changed()
         self._fit_window()
+
+    def _widen(self) -> None:
+        """Let the window follow a caption that has grown past its picture.
+
+        The canvas holds the grid at its own width, so a grid that asks for
+        more changes no size and `follow_width` is never told: the window's
+        smallest width stayed what it was and the last column was cut short."""
+        if not self._captions:
+            return              # the first readings, before the sheet is built
+        self.top.update_idletasks()
+        if self._grid.winfo_reqwidth() > self.canvas.winfo_reqwidth():
+            self._fit_window()
 
     def _fit_window(self, centre: bool = False) -> None:
         """Grow the window to what its parts ask for, never shrink it.
@@ -17889,6 +17902,8 @@ class _ContactSheet:
         if (changed and self._adjuster is not None and self._adjuster.alive()
                 and self._adjuster.number in changed):
             self._adjuster._refresh()
+        if changed:
+            self._widen()
 
     def _apply_detected(self, number: int) -> None:
         value, note = self.detected.get(number, (None, None))
@@ -17910,6 +17925,7 @@ class _ContactSheet:
         """
         self._apply_detected(number)
         self._refresh_caption(number)
+        self._widen()
 
     def reset_all(self) -> None:
         """Every frame back where the detector puts it, after asking."""
