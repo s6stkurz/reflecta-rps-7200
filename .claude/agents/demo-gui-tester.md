@@ -1,6 +1,6 @@
 ---
 name: demo-gui-tester
-description: Use at the end of a change, before calling it done. Opens the demo window (no scanner), presses every control through tools/gui_tour.py, looks at every captured frame, and reports whether the window still works and the pictures are clean -- no bands at the edges, no clipping the stored source did not have, no invented pixels, and fit and zoom showing the same pass. It reports; it never edits code or commits. Needs a display: it opens a real Tk window.
+description: Use only after a huge change to the window, or a hard merge conflict resolved in it, before calling it done. Opens the demo window (no scanner), presses every control through tools/gui_tour.py, looks at every captured frame, and reports whether the window still works and the pictures are clean -- no bands at the edges, no clipping the stored source did not have, no invented pixels, and fit and zoom showing the same pass. It reports; it never edits code or commits. Needs a display: it opens a real Tk window.
 tools: Bash, Read
 model: inherit
 ---

@@ -142,9 +142,41 @@ def test_no_tifffile() -> int:
                env={"RPS7200_NO_TIFFFILE": "1"})
 
 
+#: The files with tests that open a real window.
+WINDOW_TESTS = ["tests/test_gui.py", "tests/test_gui_tour.py",
+                "tests/test_gui_tour_step.py", "tests/test_windowing.py",
+                "tests/test_demo.py"]
+
+#: What depends on the operating system -- files, renames, locks, the console,
+#: keeping awake, the transport -- which CI runs on Windows and macOS too.
+PLATFORM_TESTS = [f"tests/test_{name}.py" for name in (
+    "awake", "library", "locks", "optional_libraries", "roll_writer",
+    "settings", "storage", "tasks", "tiff", "transport_commands",
+    "transport_reads", "trash")]
+
+#: Read by `tests/conftest.py`: without it a test that opens a window skips.
+WINDOWS_ON = {"RPS7200_GUI_TESTS": "1"}
+
+
+def test_gui() -> int:
+    """The window tests, for a big change or a hard merge conflict."""
+    print("Running the window tests (pytest)...")
+    return run(tool("pytest") + WINDOW_TESTS, env=WINDOWS_ON)
+
+
+def test_platform() -> int:
+    """The part of the suite that can differ between operating systems."""
+    print("Running the platform tests (pytest)...")
+    return run(tool("pytest") + PLATFORM_TESTS + ["-q"])
+
+
 def test_all() -> int:
-    """Both TIFF paths, which is what CI runs."""
-    return test() or test_no_tifffile()
+    """Everything: the window tests too, and both TIFF paths."""
+    print("Running every test, window tests included (pytest)...")
+    return (run(tool("pytest") + ["tests/", "--cov=rps7200",
+                                  "--cov-report=term-missing"],
+                env=WINDOWS_ON)
+            or test_no_tifffile())
 
 
 def all_() -> int:
@@ -364,6 +396,8 @@ TARGETS = {
     "test": test,
     "test-no-tifffile": test_no_tifffile,
     "test-all": test_all,
+    "test-gui": test_gui,
+    "test-platform": test_platform,
     "run": run_gui,
     "run-demo": run_demo,
     "run-sheet": run_sheet,

@@ -2972,6 +2972,7 @@ def test_compact_keeps_a_tag_added_while_it_ran(tmp_path, monkeypatch):
 # -- every file anyone relies on reaches the disk before it is named ------------
 
 
+@pytest.mark.real_flush
 def test_fsync_asks_the_drive_itself_on_macos(monkeypatch):
     """On macOS a plain fsync hands the data to the drive, whose own cache
     may hold it through a power cut; `F_FULLFSYNC` asks the drive to write

@@ -1,10 +1,11 @@
-# Every push, on all three platforms.
+# As NegPy does it (Stefan's call, 2026-12-24): the whole suite once, on Linux,
+# and on Windows and macOS only what can differ between operating systems. Runs
+# on a push to main and on a pull request for it.
 #
-# There was no CI at all, and the Makefile carried a comment -- "Both TIFF
-# paths, which is what CI should run" -- describing one that did not exist.
-# Nothing ran this suite anywhere but one Mac, which is how a window that could
-# not open on Windows or Linux, and a spool that was never freed on Windows,
-# both went unnoticed.
+# The tests that open windows are most of the suite's time and are not part of
+# that. They are for a big change or a hard merge conflict, on all three:
+#
+#     gh workflow run test.yml --ref <branch> -f window_tests=true
 #
 # `tasks.py` is called directly rather than through `make`, so a runner needs
 # no make installed and the matrix does not depend on which shell it would
@@ -13,36 +14,30 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      window_tests:
+        description: "Also run the window tests, on all three platforms"
+        type: boolean
+        default: false
 
 jobs:
-  suite:
-    name: ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  test:
+    name: Test and lint
+    runs-on: ubuntu-latest
     # A test that hangs instead of failing -- a retry loop that never ends, as
-    # one did on Windows only -- otherwise holds the runner for the default
-    # six hours and reports nothing. Each test step has its own limit below;
-    # this one is their sum plus setup. It was 40 for the whole job until the
-    # suite outgrew it: in October 2026 Windows took 24 minutes for the first
-    # pass and 16 for the second, and the job was cancelled after the second
-    # had finished, its result never reported.
-    timeout-minutes: 80
-    strategy:
-      # One platform failing should not hide the other two: the whole point is
-      # seeing which of them disagrees.
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-
+    # one did on Windows only -- otherwise holds the runner for six hours and
+    # reports nothing.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
-      # Tk is not in the Ubuntu runner's Python. Without it the GUI tests skip
-      # rather than run, and skipping is how the Tk 8.6 bug would have survived
-      # a green board.
+      # Tk is not in the Ubuntu runner's Python. Without it every module that
+      # imports the window skips, its tests of plain functions with it.
       - name: Install Tk (Linux)
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
 
       - uses: astral-sh/setup-uv@v5
@@ -58,15 +53,98 @@ jobs:
       - name: Types
         run: uv run python tasks.py type
 
-      # A display, so the window is really built rather than skipped. The other
-      # two runners have one of their own.
       - name: Tests
-        timeout-minutes: 35
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test
+        timeout-minutes: 18
+        run: xvfb-run -a uv run python tasks.py test
 
       - name: Tests without tifffile
+        timeout-minutes: 18
+        run: xvfb-run -a uv run python tasks.py test-no-tifffile
+
+  platform:
+    name: Platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # One platform failing should not hide the other.
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      # The runner's own Python is Homebrew's, which has no `_tkinter`. uv's
+      # brings Tk with it, and is what this driver is developed on.
+      - name: A Python with Tk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "UV_PYTHON=3.13" >> "$GITHUB_ENV"
+          echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --all-groups
+
+      - name: Platform tests
+        timeout-minutes: 20
+        run: uv run python tasks.py test-platform
+
+  window-tests:
+    name: Window tests (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.window_tests
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tk (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y python3-tk xvfb
+
+      - name: A Python with Tk (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          echo "UV_PYTHON=3.13" >> "$GITHUB_ENV"
+          echo "UV_PYTHON_PREFERENCE=only-managed" >> "$GITHUB_ENV"
+
+      # A Windows runner comes up at 1024x768, narrower than the contact sheet
+      # opens. The window tests ask where a popup lands inside the main window,
+      # which has no answer on a screen neither fits.
+      - name: A desktop-sized screen (Windows)
+        if: runner.os == 'Windows'
+        run: Set-DisplayResolution -Width 1920 -Height 1080 -Force
+
+      # The macOS runner comes up at 1024x768 too. This may not take: the tests
+      # that need a desktop-sized screen then skip and say why.
+      - name: A desktop-sized screen (macOS)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          brew install displayplacer
+          id=$(displayplacer list | awk '/Persistent screen id/{print $4; exit}')
+          displayplacer "id:$id res:1920x1080"
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --all-groups
+
+      # Without this a missing Tk or display would skip the tests, and pass.
+      - name: A window can be opened
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python -c "import tkinter; r = tkinter.Tk(); print('screen', r.winfo_screenwidth(), r.winfo_screenheight(), 'Tk', r.tk.call('info', 'patchlevel')); r.destroy()"
+
+      - name: Window tests
         timeout-minutes: 35
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a ' || '' }}uv run python tasks.py test-no-tifffile
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s "-screen 0 1920x1080x24" ' || '' }}uv run python tasks.py test-gui
 
 # Deliberately not run here: `reconstruct` and `verify`. Both read `library/`,
 # which is gitignored and so is never in a checkout -- there would be nothing

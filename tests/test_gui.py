@@ -3,8 +3,8 @@
 Two kinds of test live here. Most exercise module-level functions, so the logic
 that must not be wrong is checked with no display at all. The rest take the
 `window` fixture, which builds a real `ScannerGui` on the demo stand-in: they
-run wherever this Python has Tk and there is a display (CI gives Linux one with
-xvfb) and skip elsewhere. This file used to open by saying the window was
+run only when asked (`make test-gui`, or `RPS7200_GUI_TESTS=1`; see conftest),
+and then wherever this Python has Tk and there is a display. This file used to open by saying the window was
 tested without opening one, because a Tk window driven from pytest once hung
 on macOS at the second test; by the time the fixture's tests numbered in the
 dozens, that sentence described a suite that no longer existed.
@@ -18,6 +18,7 @@ import inspect
 import json
 import shutil
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -1443,6 +1444,18 @@ def window(tmp_path):
         session.shutdown()
         session.join(timeout=10)
         root.destroy()
+
+
+@pytest.fixture
+def desktop(window):
+    """Skip where the screen cannot hold the main window at its least size with
+    room around it: nothing about where a popup lands inside it, or how far a
+    pane can be dragged, can then be asked. A CI runner's macOS display comes
+    up at 1024x768; the workflow asks for more and may not get it."""
+    root = window[1]
+    width, height = root.winfo_screenwidth(), root.winfo_screenheight()
+    if width < 1280 or height < 800:
+        pytest.skip(f"a {width}x{height} screen is smaller than a desktop's")
 
 
 @pytest.fixture
@@ -8524,10 +8537,30 @@ def test_a_scan_handed_over_and_closed_in_the_same_tick_never_scans(
     app, root = window
     monkeypatch.setattr(app, "_wait_to_quit", lambda: None)
     app.calibrated = True
+    # The worker is held where it has taken the job and not begun it, until
+    # the halt is in. Left to run, it could finish the whole demo pass between
+    # the two lines below, and a pass already under way is let finish (CI,
+    # macOS, 2026-12-24: one run in several).
+    arrived, halted = threading.Event(), threading.Event()
+    lock = app.session._outstanding_lock
+
+    class HeldForTheWorker:
+        def __enter__(self):
+            if threading.current_thread() is not threading.main_thread():
+                arrived.set()
+                halted.wait(30)
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    monkeypatch.setattr(app.session, "_outstanding_lock", HeldForTheWorker())
     job = Scan(resolution=600, infrared=False, auto_exposure=False)
     app._hand_over(job)
-    # As `main`'s handler does it, from Windows' thread: no tick between.
+    assert arrived.wait(30), "the worker never took the job"
+    # As `main`'s handler does it, from Windows' thread.
     app.session.halt(console_closed=True)
+    halted.set()
     app.session.shutdown()
     events = []
     deadline = time.monotonic() + 30
@@ -16460,6 +16493,7 @@ def test_the_marks_are_in_the_captions_words():
     assert gui.marks_said([V(False, False)]) == "none over or thin"
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
         window, tmp_path, monkeypatch):
     """The tour of 2026-12-04: with "meter all frames the same" on, the sheet
@@ -16468,9 +16502,10 @@ def test_the_sheets_footer_is_reachable_with_the_switch_on_and_off(
     the count's one long line asked 1215 px and clipped the last button. The
     footer is packed from the bottom, ahead of the body; the count is wrapped;
     the window grows to what is asked, as far as the screen."""
+    _showing(window)        # or the sheet stays hidden on Windows and X11
     app, root, sheet, _ = _common_sheet(window, tmp_path, monkeypatch, count=6)
     top = sheet.top
-    top.deiconify()                      # the window behind it is withdrawn
+    top.deiconify()
 
     def reachable(label):
         root.update()
@@ -17291,11 +17326,17 @@ def _showing(window, size="1180x800+70+50"):
 
 
 def _within(child, parent):
-    """The child's client area lies inside the parent's."""
+    """The child's client area lies inside the parent's.
+
+    On Linux it may start a title bar higher: the display the tests run on
+    there has no window manager, so there is no bar, and a window placed to
+    leave room for one sits that much up."""
+    slack = (windowing._frame(parent)[1]
+             if sys.platform.startswith("linux") else 0)
     return (parent.winfo_rootx() <= child.winfo_rootx()
             and child.winfo_rootx() + child.winfo_width()
             <= parent.winfo_rootx() + parent.winfo_width()
-            and parent.winfo_rooty() <= child.winfo_rooty()
+            and parent.winfo_rooty() - slack <= child.winfo_rooty()
             and child.winfo_rooty() + child.winfo_height()
             <= parent.winfo_rooty() + parent.winfo_height())
 
@@ -17305,6 +17346,7 @@ def _where(top):
             top.winfo_width(), top.winfo_height())
 
 
+@pytest.mark.usefixtures("desktop")
 def test_every_window_the_program_opens_is_inside_the_one_it_came_from(
         window, tmp_path, monkeypatch):
     """Stefan, 2026-12-05: the calibration question "opens somewhere weird",
@@ -17376,6 +17418,7 @@ def test_every_window_the_program_opens_is_inside_the_one_it_came_from(
         copying.destroy()
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
         window, tmp_path, monkeypatch):
     """It was opened 980 wide in the middle, and then grew to what its pictures
@@ -17386,18 +17429,25 @@ def test_the_contact_sheet_is_in_the_middle_at_the_size_it_ends_up(
         window, tmp_path, monkeypatch, count=4)
     _pump(root, 300)
     top = sheet.top
-    assert top.winfo_width() > gui._px(980)       # it did grow, or this says nothing
+    grew = top.winfo_width() > gui._px(980)
     sheet_middle = top.winfo_rootx() + top.winfo_width() // 2
     root_middle = root.winfo_rootx() + root.winfo_width() // 2
     assert abs(sheet_middle - root_middle) <= 3, (sheet_middle, root_middle)
     top.destroy()
+    if not grew:
+        # Narrow fonts: the pictures asked no more than it opened with, so the
+        # middle above says nothing about a sheet that grew.
+        pytest.skip("at this font the sheet had nothing to grow for")
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_window_follows_its_parent_to_wherever_it_is_on_the_screen(
         window, tmp_path, monkeypatch):
     """Not the middle of the screen, not where the last one was: the middle of
     the window it came from, wherever that window has been put."""
-    app, root = _showing(window, "1000x700+10+10")
+    # Clear of the screen's top, where a title bar would be off it and the
+    # question would be placed in the part that shows.
+    app, root = _showing(window, "1000x700+10+60")
     app.calibrated = False
     app.ask_to_calibrate()
     root.update()
@@ -17531,7 +17581,11 @@ def _made_as_small_as_may_be(root, top, label):
 
 def _popups(window, tmp_path, monkeypatch):
     """The shortcuts, the roll browser, the frame position window and the
-    contact sheet, each open: name -> window."""
+    contact sheet, each open: name -> window.
+
+    Over a main window that is showing: Windows and X11 keep a popup of a
+    withdrawn one hidden whatever it is told, and it then measures 1x1."""
+    _showing(window)
     app, root, sheet, _folder = _common_sheet(
         window, tmp_path, monkeypatch, count=4)
     sheet.top.deiconify()
@@ -17545,6 +17599,10 @@ def _popups(window, tmp_path, monkeypatch):
              "shortcuts": app._shortcut_editor.top, "rolls": browser.top}
     for top in shown.values():
         top.deiconify()
+    # The frame-edge reader has had its say before anything is measured: an
+    # answer arriving in the middle of a test rewrote the frame position
+    # window's reading under it (CI, Ubuntu, 2026-12-24: 603 == 617).
+    assert app.edge_watch.wait(120), "the frame-edge reader never finished"
     _pump(root, 300)
     app._test_browser = browser
     return app, root, sheet, shown
@@ -17567,6 +17625,29 @@ def test_a_popup_made_as_small_as_it_may_be_loses_no_control(
     assert _made_as_small_as_may_be(root, sheet.top, "sheet, switch on") == []
     for top in shown.values():
         top.destroy()
+
+
+@pytest.mark.usefixtures("desktop")
+def test_the_sheet_widens_for_a_caption_that_grows_after_it_was_measured(
+        window, tmp_path, monkeypatch):
+    """The frame reader answers after the sheet has said how narrow it may be.
+    A caption longer than its picture then widens the grid, which the canvas
+    holds at its own width, so nothing heard of it and the last column was cut
+    short: "-17.8 units (measured)" in 71 pixels of 122 (CI, Windows,
+    2026-12-24, where the reader was slower than the test)."""
+    _showing(window)
+    app, root, sheet, _folder = _common_sheet(
+        window, tmp_path, monkeypatch, count=4)
+    sheet.top.deiconify()
+    _pump(root, 300)
+    monkeypatch.setitem(
+        type(sheet).take_readings.__globals__, "frame_caption",
+        lambda *a, **k: ("a caption wider than the picture it is under", "WARN"))
+    numbers = [r.number for r in sheet.frames]
+    sheet.take_readings({n: 17.0 for n in numbers},
+                        {n: {"source": "measured"} for n in numbers})
+    assert _made_as_small_as_may_be(root, sheet.top, "contact sheet") == []
+    sheet.top.destroy()
 
 
 def test_every_popup_opens_at_least_as_large_as_it_may_be_made(
@@ -17755,6 +17836,7 @@ def _heights(pane):
     return [pane.nametowidget(name).winfo_height() for name in pane.panes()]
 
 
+@pytest.mark.usefixtures("desktop")
 def test_no_pane_of_the_main_window_can_be_dragged_to_nothing(window):
     """Stefan, 2026-12-05: "the windows in the whole window can be ... made so
     small that you cannot see them". A divider dragged to either end leaves
@@ -17781,6 +17863,7 @@ def test_no_pane_of_the_main_window_can_be_dragged_to_nothing(window):
     assert all(h >= m for h, m in zip(heights, least)), (heights, least)
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_main_window_has_a_smallest_size_its_panes_fit_in(window):
     app, root = _opened(window)
     width, height = root.minsize()
@@ -17804,6 +17887,7 @@ def test_the_main_window_has_a_smallest_size_its_panes_fit_in(window):
     assert app._preview_notes.winfo_height() >= app._preview_notes.winfo_reqheight()
 
 
+@pytest.mark.usefixtures("desktop")
 def test_dividers_restored_from_the_settings_are_held_to_the_least_too(window):
     app, root = _opened(window)
     app.remembered["window"] = {"outer": [0], "right": [0, 1]}
@@ -17832,6 +17916,7 @@ def test_the_control_column_is_as_wide_as_its_controls_ask(window):
     assert _cut_off(app._outer.nametowidget(app._outer.panes()[0])) == []
 
 
+@pytest.mark.usefixtures("desktop")
 def test_the_main_window_shrunk_by_the_window_manager_keeps_its_panes(window):
     """A window made smaller shared its loss out by weight, down to nothing;
     each pane is held to its least as the window is resized, not only when a
@@ -17874,6 +17959,7 @@ def _caption_whole(app):
     assert _cut_off(app._preview_notes) == []
 
 
+@pytest.mark.usefixtures("desktop")
 def test_a_long_caption_wraps_beside_the_readout_and_is_not_cut_off(window):
     """The readout sits at the right of the caption's line and, with nothing to
     wrap, took the caption's place from the right: the end of every long one
