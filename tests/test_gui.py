@@ -17578,6 +17578,10 @@ def _popups(window, tmp_path, monkeypatch):
              "shortcuts": app._shortcut_editor.top, "rolls": browser.top}
     for top in shown.values():
         top.deiconify()
+    # The frame-edge reader has had its say before anything is measured: an
+    # answer arriving in the middle of a test rewrote the frame position
+    # window's reading under it (CI, Ubuntu, 2026-12-24: 603 == 617).
+    assert app.edge_watch.wait(120), "the frame-edge reader never finished"
     _pump(root, 300)
     app._test_browser = browser
     return app, root, sheet, shown
