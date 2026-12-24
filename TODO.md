@@ -204,9 +204,9 @@ Where windows open and how small they may be (CLAUDE.md, *Windows open over
 their parent*). Written and run on the demo window only, on macOS, a 1440 x 900
 screen at Tk scaling 1.33.
 
-- **Untried on a real Windows or Linux desktop, and on a second monitor.** CI
-  runs the window tests on all three (2026-12-24): that found Windows' side
-  border, now counted. Linux there has no window manager, so what one adds
+- **Untried on a real Windows or Linux desktop, and on a second monitor.** The
+  window tests ran on all three in CI (2026-12-24; now only when asked): that
+  found Windows' side border, now counted. Linux there has no window manager, so what one adds
   around a window is still assumed. The sizes are
   worked out from what the controls ask, so they should move with the font,
   but `USABLE` (85% of the screen's height) is one Mac's menu bar and dock,
@@ -2012,9 +2012,10 @@ commits change when film moves, and `PROTOCOL_REVISION` is 7 because of them:
   *Proposal:* one `rps7200/durable.py` holding `fsync`, `sync_dir`, `replace`
   and `write_atomic`, the three call it, and the tests patch it there.
   (CRA-11, deferred by the batch 3 plan)
-- **Can the window tests skip silently in CI?** *Proposal:* a CI step printing
-  whether `import tkinter` works, `test_gui`'s `importorskip` a hard failure on
-  Linux, and pytest run with `-rs`. (T-12)
+- **Can the window tests skip silently in CI?** The `window-tests` job now
+  fails where a window cannot be opened (2026-12-24). Left: the `test` job
+  would still skip, unremarked, the plain-function tests of a module that
+  imports Tk. *Proposal:* pytest run with `-rs`. (T-12)
 - **A per-test timeout.** *Proposal:* add `pytest-timeout` as a dev dependency
   with a generous default (120 s; 600 s for `test_gui`), so a Tk hang fails
   locally instead of stalling. (T-16)

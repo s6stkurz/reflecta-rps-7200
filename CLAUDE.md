@@ -7,9 +7,11 @@ below are load-bearing: each exists because breaking it cost real time.
 
 ```bash
 make fix lint type  # seconds; before every commit, with the tests below
-make all          # fix + lint + type + every test, about 40 min (see Testing)
-make test         # pytest only, with coverage
-make test-all     # both TIFF paths: tifffile present and absent
+make all          # fix + lint + type + test, about 13 min (see Testing)
+make test         # pytest with coverage; tests that open a window skip
+make test-gui     # only the tests that open a window: see Testing for when
+make test-all     # every test, window tests too, with and without tifffile
+make test-platform  # what can differ between operating systems, under a minute
 make lint         # ruff check
 make type         # ty check (not mypy)
 make fix          # safe autofixes only
@@ -58,6 +60,7 @@ agreement.
 We use `pytest`. New features should include unit tests in the `tests/`
 directory. `make test` skips tests marked `hardware` by default (see `addopts`
 in `pyproject.toml`), so the suite stays runnable with no scanner on the bus.
+It also skips every test that opens a window (below).
 
 **Test the host side against stored bytes, not against the scanner.** Every
 library entry keeps its raw bytes, its shading reference and its CCD mask, so
@@ -85,13 +88,39 @@ files a test's pass into the checkout's `library/`, and sizes demo passes from
 a small table of its own (`SMALL_PASS_SHAPES`) rather than the device's
 megapixels -- swapped where `rps7200.demo` reads it, so nothing else sees it;
 a test of the sizing itself is marked `real_pass_shapes`, and one whose
-stored pictures have real widths sets rows with `pass_shapes`.
+stored pictures have real widths sets rows with `pass_shapes`. It also leaves
+out the flush to the disk that `library._fsync` asks for -- two of the largest
+test files took 431 s with it and 89 s without -- and a test about the flush
+itself is marked `real_flush`.
+
+### Tests that open a window: only after a huge change or a hard conflict
+
+**Stefan's call, 2026-12-24: the window tests are not run every time.**
+`tests/conftest.py` skips any test that opens a Tk window unless
+`RPS7200_GUI_TESTS=1`, so `make test`, `make all` and the CI that runs on a
+push all leave them out. Run them after a huge change to the window, or once a
+hard merge conflict in it has been resolved, and not otherwise; when in doubt,
+ask him.
+
+```bash
+make test-gui      # here: it opens windows on this screen
+gh workflow run test.yml --ref <branch> -f window_tests=true  # CI, all three
+```
+
+A window test you wrote or changed is still run, by name, or it has never
+been seen to run:
+
+```bash
+RPS7200_GUI_TESTS=1 uv run pytest tests/test_gui.py -k <name>
+```
+
+A skip is not a pass: say that the window tests did not run when they did not.
 
 ### After a change: the tests for what changed, not the whole suite
 
 **Run `make fix lint type`, then only the test files that cover what you
-touched** (Stefan's call, 2026-12-24). The whole suite is about 4,200 tests and
-took 40 minutes on his Mac. Cover the module's own `tests/test_<name>.py` and
+touched** (Stefan's call, 2026-12-24). The whole suite is about 4,200 tests;
+without the window tests it took 13 minutes on his Mac (2026-12-24). Cover the module's own `tests/test_<name>.py` and
 every other file that imports or drives what changed -- grep `tests/` for the
 names:
 
@@ -104,18 +133,25 @@ uv run pytest tests/test_scanpath.py tests/test_scanpath_job.py -q
 across many modules; when in doubt, ask him. Say which test files ran, and
 that the whole suite did not.
 
-CI runs the whole suite on every push, on all three platforms, so look at
-`gh run list` after pushing: that is where a break outside the files you chose
-shows up.
+CI (`.github/workflows/test.yml`) runs on a push or a pull request to `main`,
+or when asked (`gh workflow run test.yml --ref <branch>`); **a push to any
+other branch runs nothing**. Linux runs lint, types and the whole suite, with
+and without tifffile. Windows and macOS run only `make test-platform` --
+files, renames, locks, settings, keeping awake, the transport -- so a break
+only they show, outside the files `tasks.PLATFORM_TESTS` names, is not caught
+there: a new test of something that depends on the operating system goes on
+that list. Look at `gh run list` after pushing to `main`: that is where a
+break outside the files you chose shows up.
 
-### The last step of a big change to the window: the demo-gui-tester agent
+### The last step of a huge change to the window: the demo-gui-tester agent
 
-**Run the `demo-gui-tester` agent only when something big changes in the
-GUI** -- a new window or panel, a reworked flow, a change to what the window
-shows or how it draws a picture. Not for every change: the tests above are the
-check for everything else, a small addition to the window included (Stefan's
-call, 2026-12-06). When in doubt, say what changed in the window and let him
-say whether the tour is worth its two minutes.
+**Run the `demo-gui-tester` agent only after a huge change to the window, or a
+hard merge conflict resolved in it** -- a new window or panel, a reworked
+flow, a change to what the window shows or how it draws a picture. Not for
+every change: the tests above are the check for everything else, a small
+addition to the window included (Stefan's calls, 2026-12-06 and 2026-12-24).
+When in doubt, say what changed in the window and let him say whether the tour
+is worth its two minutes.
 
 It opens the demo window through `tools/gui_tour.py` (never
 the scanner) and presses every control. It judges every frame the window
@@ -665,9 +701,12 @@ rules live; its arithmetic is plain functions on rectangles
   first (`_showing`).
 - **Sizes are measured on macOS only**, a 1440 x 900 screen at Tk scaling
   1.33. The figures above (774, 335, the minimum sizes) are that display's;
-  the rules are content-based so they move with another. Windows and Linux are
-  tried by CI, on a 1920 x 1080 virtual screen with nobody looking, not on a
-  desktop (TODO.md).
+  the rules are content-based so they move with another. The window tests run
+  on all three platforms in CI when asked (`window_tests`, under Testing), on
+  a 1920 x 1080 screen with nobody looking; a Windows or Linux desktop is
+  untried (TODO.md). The workflow has to enlarge the Windows and macOS
+  runners' screens from 1024 x 768, and a test that needs a desktop-sized one
+  uses the `desktop` fixture, which skips below 1280 x 800.
 
 ## Measuring
 

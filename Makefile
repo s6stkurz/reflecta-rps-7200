@@ -36,10 +36,21 @@ test:
 test-no-tifffile:
 	@$(PY) tasks.py test-no-tifffile
 
-# Both TIFF paths, which is what CI runs.
+# Everything: the window tests too, and both TIFF paths.
 .PHONY: test-all
 test-all:
 	@$(PY) tasks.py test-all
+
+# The tests that open real windows. `make test` leaves them out: they are for
+# a big change or a hard merge conflict.
+.PHONY: test-gui
+test-gui:
+	@$(PY) tasks.py test-gui
+
+# What can differ between operating systems; CI runs it on Windows and macOS.
+.PHONY: test-platform
+test-platform:
+	@$(PY) tasks.py test-platform
 
 # Safe autofixes only -- unused imports, redundant f-strings and the like.
 # This is what `all` runs, and what to run before committing.

@@ -60,9 +60,45 @@ if os.environ.get("RPS7200_NO_TIFFFILE"):
 import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
+from rps7200 import library  # noqa: E402
 from rps7200 import settings as window_settings  # noqa: E402
 from rps7200.direct import DirectScanner, RollFrame, Settings  # noqa: E402
 from rps7200.usb_transport import CheckCondition  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _windows_only_on_request(monkeypatch):
+    """A test that opens a real window is skipped unless it was asked for, by
+    `make test-gui` or `make test-all` (`RPS7200_GUI_TESTS=1`).
+
+    They are most of the suite's time -- each builds the whole window on the
+    real display -- and are for a big change or a hard merge conflict, not for
+    every run. Refused where the window is made rather than marked test by
+    test, so a new one cannot slip into the ordinary run."""
+    if os.environ.get("RPS7200_GUI_TESTS") == "1":
+        return
+    try:
+        import tkinter
+    except ImportError:
+        return
+
+    def not_asked_for(*_args, **_kwargs):
+        pytest.skip("opens a real window: `make test-gui`")
+
+    monkeypatch.setattr(tkinter.Tk, "__init__", not_asked_for)
+
+
+@pytest.fixture(autouse=True)
+def _no_disk_flush(request, monkeypatch):
+    """What a test writes is thrown away, so it is not forced onto the disk.
+
+    The driver flushes every file it saves (`library._fsync`, `F_FULLFSYNC` on
+    macOS), and the tests saved thousands: two of the heaviest files took 431 s
+    with it and 89 s without (2026-12-24). A test of the flushing itself is
+    marked `real_flush`; one that watches the flushes patches the helper over
+    this."""
+    if request.node.get_closest_marker("real_flush") is None:
+        monkeypatch.setattr(library, "_fsync", lambda _fd: None)
 
 
 @pytest.fixture(autouse=True)

@@ -1409,9 +1409,11 @@ before proposing it again.
 ## Development
 
 ```sh
-make all          # fix + lint + type + every test (about 40 minutes)
-make test         # pytest with coverage
-make test-all     # both TIFF paths: tifffile present and absent
+make all          # fix + lint + type + test (about 13 minutes)
+make test         # pytest with coverage; tests that open a window skip
+make test-gui     # only the tests that open a window
+make test-all     # every test, window tests too, with and without tifffile
+make test-platform  # what can differ between operating systems
 make fix          # safe autofixes only
 make lint         # ruff
 make type         # ty (not mypy)
@@ -1426,11 +1428,14 @@ the real change.
 
 Before committing: `make fix lint type`, then the test files that cover what changed
 (`uv run pytest tests/test_<name>.py`). The whole suite is left to CI, and to `make all`
-for a change that reaches across many modules.
+for a change that reaches across many modules. The tests that open a window run only
+after a huge change to it or a hard merge conflict: `make test-gui`, or
+`gh workflow run test.yml --ref <branch> -f window_tests=true` for all three platforms.
 
 The suite runs with no scanner on the bus — `addopts = -m 'not hardware'` deselects the
 nine tests in `tests/test_hardware.py`, which open the device and send nothing but INQUIRY
-and READ STATE. CI runs the whole thing on macOS, Linux and Windows.
+and READ STATE. CI runs on pushes and pull requests to `main`: the whole suite on Linux,
+and on Windows and macOS what can differ between operating systems.
 
 Host-side behaviour is tested against **stored bytes, not against the scanner**: every
 library entry keeps its raw bytes, shading reference and CCD mask, so decoding, correction

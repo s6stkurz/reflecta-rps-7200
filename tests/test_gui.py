@@ -3,8 +3,8 @@
 Two kinds of test live here. Most exercise module-level functions, so the logic
 that must not be wrong is checked with no display at all. The rest take the
 `window` fixture, which builds a real `ScannerGui` on the demo stand-in: they
-run wherever this Python has Tk and there is a display (CI gives Linux one with
-xvfb) and skip elsewhere. This file used to open by saying the window was
+run only when asked (`make test-gui`, or `RPS7200_GUI_TESTS=1`; see conftest),
+and then wherever this Python has Tk and there is a display. This file used to open by saying the window was
 tested without opening one, because a Tk window driven from pytest once hung
 on macOS at the second test; by the time the fixture's tests numbered in the
 dozens, that sentence described a suite that no longer existed.
@@ -18,6 +18,7 @@ import inspect
 import json
 import shutil
 import sys
+import threading
 import time
 import types
 from pathlib import Path
@@ -8536,10 +8537,30 @@ def test_a_scan_handed_over_and_closed_in_the_same_tick_never_scans(
     app, root = window
     monkeypatch.setattr(app, "_wait_to_quit", lambda: None)
     app.calibrated = True
+    # The worker is held where it has taken the job and not begun it, until
+    # the halt is in. Left to run, it could finish the whole demo pass between
+    # the two lines below, and a pass already under way is let finish (CI,
+    # macOS, 2026-12-24: one run in several).
+    arrived, halted = threading.Event(), threading.Event()
+    lock = app.session._outstanding_lock
+
+    class HeldForTheWorker:
+        def __enter__(self):
+            if threading.current_thread() is not threading.main_thread():
+                arrived.set()
+                halted.wait(30)
+            return lock.__enter__()
+
+        def __exit__(self, *exc):
+            return lock.__exit__(*exc)
+
+    monkeypatch.setattr(app.session, "_outstanding_lock", HeldForTheWorker())
     job = Scan(resolution=600, infrared=False, auto_exposure=False)
     app._hand_over(job)
-    # As `main`'s handler does it, from Windows' thread: no tick between.
+    assert arrived.wait(30), "the worker never took the job"
+    # As `main`'s handler does it, from Windows' thread.
     app.session.halt(console_closed=True)
+    halted.set()
     app.session.shutdown()
     events = []
     deadline = time.monotonic() + 30
