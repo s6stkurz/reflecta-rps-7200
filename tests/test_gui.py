@@ -846,7 +846,7 @@ def test_the_histogram_is_always_on_screen():
     assert not hasattr(gui, "_Histogram"), "the separate window is gone"
     assert not hasattr(gui.ScannerGui, "on_histogram")
     assert "Histogram" not in inspect.getsource(gui.ScannerGui._fill_result_menu)
-    built = inspect.getsource(gui.ScannerGui._build_preview)
+    built = inspect.getsource(gui.ScannerGui._build_picture)
     assert "_HistogramPanel(top)" in built and "self.histogram.place()" in built
     # Placed, not packed: it floats over the picture rather than taking width
     # from it, and a canvas redraw cannot clear it.
@@ -3489,7 +3489,8 @@ def test_every_surface_asks_for_a_menu_the_same_three_ways():
     """X11 sends Button-3, a Mac trackpad's two-finger tap arrives as
     Button-2, and Control-click is for people with neither."""
     assert gui.MENU_EVENTS == ("<Button-3>", "<Button-2>", "<Control-Button-1>")
-    for source in (inspect.getsource(gui.ScannerGui._build_preview),
+    for source in (inspect.getsource(gui.ScannerGui._build_picture),
+                   inspect.getsource(gui.ScannerGui._build_filmstrip),
                    inspect.getsource(gui._ContactSheet._cell)):
         assert "MENU_EVENTS" in source
 
@@ -3882,7 +3883,7 @@ def test_flipping_all_agrees_the_strip_rather_than_swapping_each():
 def test_flipping_all_twice_lands_where_it_started():
     """Which is what makes the menu item that says "unflip all" do that."""
     import inspect
-    assert "Unflip all" in inspect.getsource(gui._ContactSheet.on_cell_menu)
+    assert "Unflip all" in inspect.getsource(gui._ContactSheet._fill_cell_menu)
 
 
 # -- the keyboard ------------------------------------------------------------
@@ -4265,7 +4266,7 @@ def test_every_menu_item_that_has_a_key_shows_it():
         assert f'accelerator=self.accelerator("{action_id}")' in preview_menu \
             or f'"{action_id}"' in preview_menu, action_id
 
-    cell_menu = inspect.getsource(gui._ContactSheet.on_cell_menu)
+    cell_menu = inspect.getsource(gui._ContactSheet._fill_cell_menu)
     for action_id in ("sheet_rotate_right", "sheet_rotate_left",
                       "sheet_rotate_180", "sheet_straighten", "sheet_flip",
                       "sheet_toggle", "sheet_adjust", "sheet_show"):
@@ -4319,7 +4320,8 @@ def test_right_clicking_a_cell_selects_it_first():
     either alone."""
     import inspect
     source = inspect.getsource(gui._ContactSheet.on_cell_menu)
-    assert source.index("self._select(index)") < source.index("self.menu.delete")
+    assert source.index("self._select(index)") < source.index(
+        "self._fill_cell_menu(index)") < source.index("self.menu.tk_popup")
 
 
 def test_the_sheet_offers_the_same_turns_the_window_does():

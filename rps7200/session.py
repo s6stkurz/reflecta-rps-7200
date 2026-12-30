@@ -1333,6 +1333,16 @@ def roll_frame_label(roll: str, number: int) -> str:
     return f"{roll}-{int(number):02d}"
 
 
+def notes_of(job: Roll, number: int, frame: str) -> FilmNotes:
+    """The film notes one frame's scan is filed with: the roll's own, its
+    ``frame`` label, and what was written about this frame (`Roll.
+    frame_notes`) after the notes about the whole film."""
+    own = next((str(note).strip() for n, note in job.frame_notes
+                if int(n) == int(number)), "")
+    return replace(job.notes, frame=frame,
+                   notes="; ".join(filter(None, (job.notes.notes, own))))
+
+
 def roll_membership(roll: str, number: int, kind: str, folder: Any, *,
                     strip: int | None = None,
                     roll_number: int | None = None) -> dict[str, Any]:
@@ -5613,6 +5623,10 @@ class Roll:
     #: were (Stefan's call, 2026-10-10). One Stop ends both; a roll metered
     #: once meters again for the second. None for any other roll.
     rest_from: int | None = None
+    #: What was written about single frames, ``(frame number, note)``: filed
+    #: with that frame, after the roll's own `notes` (`notes_of`). By the
+    #: place on the strip, as `only` is.
+    frame_notes: tuple[tuple[int, str], ...] = ()
 
 
 #: What a look prescan's `roll_membership` says it is, beside "frame",
@@ -9794,7 +9808,8 @@ class ScanSession:
                     # which gave a whole roll one library signature and made
                     # its entries unfindable from the roll. By its number
                     # across a roll of strips, never by its place.
-                    notes = replace(job.notes, frame=roll_frame_label(name, rn))
+                    notes = notes_of(job, number,
+                                     frame=roll_frame_label(name, rn))
                     #: This frame's own file, and what its picture's filing
                     #: said of it: bound to this frame, since the writer
                     #: answers up to `FrameWriter.DEPTH` frames later, and a

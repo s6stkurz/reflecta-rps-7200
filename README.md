@@ -377,7 +377,24 @@ make run                        # the scanner
 make run-demo                   # no scanner: stored library entries drive the window
 make run-sheet                  # no scanner, no film: the contact sheet on a
                                 # stored walk, re-measured on every launch
+make run-strip                  # the scanner, with the strip in the window itself
+make run-strip-demo             # the same with no scanner
 ```
+
+`make run-strip` opens `tools/strip_window.py`: the same program with the main window and
+the contact sheet as one. The large picture and the settings are on the left; the strip's
+frames, what belongs to the frame clicked, and the two buttons are on the right. A frame
+that has been scanned shows its scan, and its prescan is a right-click away. The arrow keys
+move the clicked frame, one step a press and on while held; dragging sideways with the right
+button held on Centre changes the step. It shares the library, the rolls and the settings
+file with the window `make run` opens, so the two refuse each other.
+
+Small print is not on screen there: rest the pointer on a control and what there is to
+know about it appears beside it. A strip is only ever prescanned by its button; its frames
+are scanned from their pictures. Infrared is always read at the scan's resolution, a walk
+never aims a frame by itself, and there is no "dry run" and no "reverse the direction":
+for those, use `make run`. "Align an edge" stays pressed, in blue, until the next click on
+the prescan.
 
 `make run-sheet` opens `rolls/aligned-strip` with `--demo --look-only`. `rolls/` is
 gitignored, so that walk exists only on the machine that walked it; `--open-roll` names

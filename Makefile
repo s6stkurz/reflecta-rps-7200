@@ -63,7 +63,7 @@ fix:
 # is pressed. `--demo` needs no scanner at all and drives the window from
 # stored library entries.
 #
-# On Windows these three start the window apart from this console and return
+# On Windows these start the window apart from this console and return
 # once it is running, so closing the console cannot end a scan -- unless the
 # terminal's job will not let the window go, which they say; what it prints
 # goes to a log file whose path they print. tasks.py: start_apart.
@@ -81,6 +81,16 @@ run-demo:
 .PHONY: run-sheet
 run-sheet:
 	@$(PY) tasks.py run-sheet
+
+# The same software with the strip's frames in the window itself instead of in
+# a sheet over it: tools/strip_window.py. `run` opens the window it always did.
+.PHONY: run-strip
+run-strip:
+	@$(PY) tasks.py run-strip
+
+.PHONY: run-strip-demo
+run-strip-demo:
+	@$(PY) tasks.py run-strip-demo
 
 # Whole-file reformat. Deliberately NOT part of `all`, and not to be run
 # casually: this source is hand-wrapped at ~79 columns with aligned comment
