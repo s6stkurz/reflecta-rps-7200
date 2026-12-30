@@ -206,15 +206,16 @@ CREATE_BREAKAWAY_FROM_JOB = 0x01000000
 CREATE_NO_WINDOW = 0x08000000
 
 
-def window(arguments: list[str], logs: Path) -> int:
-    """Start `tools/gui.py` with these arguments.
+def window(arguments: list[str], logs: Path,
+           script: str = "tools/gui.py") -> int:
+    """Start `tools/gui.py` with these arguments, or the window ``script`` is.
 
     Apart from this console on Windows (`start_apart`). Elsewhere attached to
     the terminal and waited for, as it always was: Ctrl-C, SIGTERM and the
     terminal closing all reach it there as Quit's "stop after the frame in
     flight" (`DeferredInterrupt`), so there is nothing to work around.
     """
-    command = [sys.executable, "tools/gui.py", *arguments]
+    command = [sys.executable, script, *arguments]
     if not APART:
         return run(command)
     return start_apart(command, logs)
@@ -343,6 +344,24 @@ def run_sheet() -> int:
                   DEMO_LOGS)
 
 
+#: The window with the strip in it: the main window and the contact sheet as
+#: one, on the same code. `make run` goes on opening `tools/gui.py`.
+STRIP_WINDOW = "tools/strip_window.py"
+
+
+def run_strip() -> int:
+    """`run`'s window with the strip's frames in it."""
+    print("Starting the scanner window with the strip in it...")
+    return window([], LOGS, STRIP_WINDOW)
+
+
+def run_strip_demo() -> int:
+    """The same with no scanner: "Prescan strip" walks a made-up one."""
+    print("Starting the window with the strip in it, in demo mode "
+          "(no scanner)...")
+    return window(["--demo"], DEMO_LOGS, STRIP_WINDOW)
+
+
 def format_() -> int:
     """Whole-file reformat. Deliberately NOT part of `all`, and not to be run
     casually: this source is hand-wrapped with aligned comment blocks, and
@@ -401,6 +420,8 @@ TARGETS = {
     "run": run_gui,
     "run-demo": run_demo,
     "run-sheet": run_sheet,
+    "run-strip": run_strip,
+    "run-strip-demo": run_strip_demo,
     "format": format_,
     "reconstruct": reconstruct,
     "verify": verify,

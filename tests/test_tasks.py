@@ -90,12 +90,17 @@ def test_each_window_target_starts_apart_on_windows(tasks, monkeypatch):
     tasks.run_gui()
     tasks.run_demo()
     tasks.run_sheet()
+    tasks.run_strip()
+    tasks.run_strip_demo()
     gui = [sys.executable, "tools/gui.py"]
+    strip = [sys.executable, "tools/strip_window.py"]
     assert apart == [
         (gui, tasks.ROOT / "logs"),
         (gui + ["--demo"], tasks.ROOT / "demo" / "logs"),
         (gui + ["--demo", "--look-only", "--open-roll", tasks.DEMO_ROLL],
          tasks.ROOT / "demo" / "logs"),
+        (strip, tasks.ROOT / "logs"),
+        (strip + ["--demo"], tasks.ROOT / "demo" / "logs"),
     ]
 
 

@@ -592,6 +592,26 @@ EDGE_LIGHT = {frame_edges.IDLE: "#5a5a5a", frame_edges.READING: "#3d7bd9",
 
 
 class ScannerGui:
+    #: Which group each control is counted and reset with, by the title of
+    #: the group's header. A layout that groups them another way says its own
+    #: (`tools/strip_window.py`).
+    PANELS: dict[str, tuple[str, ...]] = PANEL_CONTROLS
+    #: What the settings file calls this layout's size and its dividers, and
+    #: the attribute each divider's paned window is. A layout's own names, so
+    #: two that share a settings file do not move each other's dividers.
+    GEOMETRY = "geometry"
+    SASHES: tuple[tuple[str, str], ...] = (("outer", "_outer"),
+                                           ("right", "_right"))
+    #: The size it opens at the first time, as drawn at 96 dpi.
+    SIZE = (1280, 860)
+    #: What a message tells him to press, in this layout's own words: a walk,
+    #: a roll with no sheet, the sheet's button, and what to do where a small
+    #: move went the wrong way.
+    WALK_HOW = "Tick 'dry run' and press Scan roll."
+    ROLL_BUTTON = "Roll"
+    SCAN_BUTTON = "Scan chosen frames"
+    WRONG_WAY = "tick 'reverse the direction'"
+
     def __init__(self, root: tk.Tk, session: ScanSession, demo: bool = False,
                  settings_path=None, look_only: bool = False,
                  open_roll=None, logs=None, notes=()):
@@ -892,8 +912,8 @@ class ScannerGui:
 
         windowing.Main.root = root
         root.title("Reflecta RPS 7200" + ("  --  demo" if demo else ""))
-        root.geometry(_fits(root, self.remembered["window"].get("geometry"))
-                      or _geometry(1280, 860))
+        root.geometry(_fits(root, self.remembered["window"].get(self.GEOMETRY))
+                      or _geometry(*self.SIZE))
         root.minsize(_px(900), _px(600))
         # A callback that raises is kept and said, not printed to a stderr
         # nobody reads (`_tk_error`).
@@ -1274,8 +1294,17 @@ class ScannerGui:
         # are clamped to a window that has not been laid out yet.
         self._later(120, self._restore_sashes)
 
+    def _window_state(self) -> dict:
+        """The window's size and its dividers, as the settings file keeps
+        them, under this layout's own names (`GEOMETRY`, `SASHES`)."""
+        state: dict = {self.GEOMETRY: self.root.winfo_geometry()}
+        for name, attribute in self.SASHES:
+            state[name] = _sash_positions(getattr(self, attribute))
+        return state
+
     def _restore_sashes(self) -> None:
-        for name, pane in (("outer", self._outer), ("right", self._right)):
+        for name, attribute in self.SASHES:
+            pane = getattr(self, attribute)
             wanted = self.remembered["window"].get(name) or []
             for index, position in enumerate(wanted):
                 try:
@@ -1332,6 +1361,13 @@ class ScannerGui:
             pass
         return True
 
+    def _controls_kept(self) -> dict:
+        """The controls as the settings file keeps them. Its own, for the
+        layout that does not offer every one of them
+        (`tools/strip_window.py`): the two share the file."""
+        return {key: getattr(self, f"v_{key}").get()
+                for key in REMEMBERED if hasattr(self, f"v_{key}")}
+
     def _remember(self) -> tuple[bool, str]:
         """Gather the setup and write it. Never allowed to stop the window.
 
@@ -1358,13 +1394,13 @@ class ScannerGui:
             return False, said
         why: list[str] = []
         try:
-            controls = {key: getattr(self, f"v_{key}").get()
-                        for key in REMEMBERED if hasattr(self, f"v_{key}")}
+            controls = self._controls_kept()
             film = {key: self.fields[key].get()
                     for key in REMEMBERED_FILM if key in self.fields}
-            window = {"geometry": self.root.winfo_geometry()}
-            for name, pane in (("outer", self._outer), ("right", self._right)):
-                window[name] = _sash_positions(pane)
+            # Over what the file holds, so the other layout's own size and
+            # dividers (`tools/strip_window.py`) are kept, not erased.
+            window = dict(self.remembered.get("window") or {})
+            window.update(self._window_state())
             saved = settings.save({
                 "controls": controls,
                 "film": film,
@@ -1914,7 +1950,7 @@ class ScannerGui:
 
     def _resettable_names(self) -> tuple:
         """Every control a reset can reach, panels first then the homeless."""
-        names = [n for panel in PANEL_CONTROLS.values() for n in panel]
+        names = [n for panel in self.PANELS.values() for n in panel]
         return tuple(names) + PANEL_LESS
 
     def _take_defaults(self) -> None:
@@ -1961,7 +1997,7 @@ class ScannerGui:
     def _refresh_panels(self) -> None:
         self._panel_job = None
         for title, (count, reset) in self._panel_marks.items():
-            names = PANEL_CONTROLS.get(title, ())
+            names = self.PANELS.get(title, ())
             changed = changed_controls(self._values(names), self.defaults, names)
             if changed:
                 count.configure(text=f"· {len(changed)}")
@@ -2000,7 +2036,7 @@ class ScannerGui:
 
     def on_reset_panel(self, title: str) -> None:
         """The header's arrow: that panel, and nothing else."""
-        moved = self._reset_names(PANEL_CONTROLS.get(title, ()))
+        moved = self._reset_names(self.PANELS.get(title, ()))
         if moved:
             self._say(f"{title}: put back {', '.join(moved)}")
 
@@ -2461,7 +2497,16 @@ class ScannerGui:
         self.v_outnote.set(output_note(self.session.out_format))
 
     def _build_preview(self, parent: ttk.PanedWindow) -> None:
-        top = ttk.Frame(parent)
+        self._build_picture(parent)
+        self._build_filmstrip(parent)
+        self._build_progress(parent)
+        self._sync_exposure()
+        self._sync_film()
+        self._show_estimate()
+
+    def _build_picture(self, parent: ttk.PanedWindow) -> None:
+        """The picture, its toolbar, its caption and its histogram."""
+        top = self._picture_box = ttk.Frame(parent)
         parent.add(top, weight=5)
         # Packed last, below: the toolbar and the caption are packed from the
         # bottom first, so the picture is what gives way when the pane is
@@ -2486,30 +2531,7 @@ class ScannerGui:
         self._scrolls(self.canvas, self._wheel_over_picture,
                       precise=self._touchpad_over_picture)
 
-        bar = self._preview_bar = ttk.Frame(top, padding=(6, 4))
-        ttk.Label(bar, text="view").pack(side="left")
-        self.v_channel = tk.StringVar(value="RGB")
-        self.channel_buttons = {}
-        for name in preview.CHANNELS:
-            b = ttk.Radiobutton(bar, text=name, value=name,
-                                variable=self.v_channel,
-                                command=self._on_view_chosen)
-            b.pack(side="left", padx=1)
-            self.channel_buttons[name] = b
-        self.v_invert = tk.BooleanVar(value=True)
-        ttk.Checkbutton(bar, text="invert", variable=self.v_invert,
-                        command=self._redraw_all).pack(side="left", padx=(12, 0))
-        ttk.Button(bar, text="+", width=3,
-                   command=lambda: self._zoom_by(2.0)).pack(side="right")
-        ttk.Button(bar, text="−", width=3,
-                   command=lambda: self._zoom_by(0.5)).pack(side="right")
-        ttk.Button(bar, text="1:1", width=4,
-                   command=lambda: self._set_zoom(self._finest())).pack(side="right")
-        ttk.Button(bar, text="Fit", width=4,
-                   command=lambda: self._set_zoom(0.0)).pack(side="right")
-        self.v_zoomtext = tk.StringVar(value="fit")
-        ttk.Label(bar, textvariable=self.v_zoomtext, width=7,
-                  anchor="e").pack(side="right", padx=(0, 8))
+        bar = self._preview_bar = self._build_view_bar(top)
         # Fixed width and monospaced: it changes on every mouse move, and a
         # label that resizes with its text drags what is beside it with it.
         # On the caption's line, at its right, and not in the toolbar, where
@@ -2542,6 +2564,36 @@ class ScannerGui:
         self.histogram = _HistogramPanel(top)
         self.histogram.place()
 
+    def _build_view_bar(self, top) -> ttk.Frame:
+        """Which channel, inverted or not, and how large."""
+        bar = ttk.Frame(top, padding=(6, 4))
+        ttk.Label(bar, text="view").pack(side="left")
+        self.v_channel = tk.StringVar(value="RGB")
+        self.channel_buttons = {}
+        for name in preview.CHANNELS:
+            b = ttk.Radiobutton(bar, text=name, value=name,
+                                variable=self.v_channel,
+                                command=self._on_view_chosen)
+            b.pack(side="left", padx=1)
+            self.channel_buttons[name] = b
+        self.v_invert = tk.BooleanVar(value=True)
+        ttk.Checkbutton(bar, text="invert", variable=self.v_invert,
+                        command=self._redraw_all).pack(side="left", padx=(12, 0))
+        ttk.Button(bar, text="+", width=3,
+                   command=lambda: self._zoom_by(2.0)).pack(side="right")
+        ttk.Button(bar, text="−", width=3,
+                   command=lambda: self._zoom_by(0.5)).pack(side="right")
+        ttk.Button(bar, text="1:1", width=4,
+                   command=lambda: self._set_zoom(self._finest())).pack(side="right")
+        ttk.Button(bar, text="Fit", width=4,
+                   command=lambda: self._set_zoom(0.0)).pack(side="right")
+        self.v_zoomtext = tk.StringVar(value="fit")
+        ttk.Label(bar, textvariable=self.v_zoomtext, width=7,
+                  anchor="e").pack(side="right", padx=(0, 8))
+        return bar
+
+    def _build_filmstrip(self, parent: ttk.PanedWindow) -> None:
+        """Every pass of this session, small, in the order it came."""
         middle = ttk.Frame(parent)
         parent.add(middle, weight=1)
         self.strip = tk.Canvas(middle, height=_px(THUMB_H + 12), background="#111",
@@ -2558,6 +2610,8 @@ class ScannerGui:
             self.strip.bind(seq, self.on_strip_menu)
         self.menu = tk.Menu(self.root, tearoff=0)
 
+    def _build_progress(self, parent: ttk.PanedWindow) -> None:
+        """What the scanner is doing, the two ways to end it, and the log."""
         bottom = ttk.Frame(parent)
         parent.add(bottom, weight=2)
         prog = self._progress_box = ttk.Frame(bottom, padding=(6, 4))
@@ -2606,10 +2660,6 @@ class ScannerGui:
         self._scrolls(self.log,
                       lambda n, _side: self.log.yview_scroll(n, "units"),
                       precise=lambda dx, dy: _scroll_pixels(self.log, 0, dy))
-
-        self._sync_exposure()
-        self._sync_film()
-        self._show_estimate()
 
     # -- reading the controls ---------------------------------------------
 
@@ -2882,8 +2932,7 @@ class ScannerGui:
             "into the gears, so the first small moves land short; a prescan "
             "shows where it went.\n\n"
             "Back and forward follow the film, which may not be left and right "
-            "as you see it. If it goes the wrong way, tick 'reverse the "
-            "direction'.")
+            f"as you see it. If it goes the wrong way, {self.WRONG_WAY}.")
 
     def on_choose_out(self) -> None:
         """The output folder, from the dialog.
@@ -3523,7 +3572,7 @@ class ScannerGui:
             self.session.arrange(self.current.rotation, self.current.flipped)
 
     def on_roll(self, *, opened: Path | None = None,
-                restored: str = "") -> None:
+                restored: str = "", dry: bool | None = None) -> None:
         """The Roll button: a walk or a roll, placed (`roll_target`), asked
         about once, and handed over.
 
@@ -3532,7 +3581,8 @@ class ScannerGui:
         and ``restored`` what opening it put back into the controls, said
         (`controls_said`). The press is then asked again from the top, so
         everything below reads the strip's settings, not those it was
-        pressed with.
+        pressed with. ``dry`` is a walk or a roll whatever the "dry run" box
+        says: a button of its own for the walk (`tools/strip_window.py`).
         """
         # The key reaches here as well as the button, and only the button is
         # greyed while the scanner works: a second roll was queued behind the
@@ -3547,7 +3597,7 @@ class ScannerGui:
             return
         if self._calibration_missing():
             return
-        dry = self.v_dryrun.get()
+        dry = self.v_dryrun.get() if dry is None else dry
         # Where it goes, decided before anything is asked so the question can
         # say it (`roll_target`): a new roll, the next strip of the roll the
         # box names, a strip of it the window has open, or a roll from before
@@ -3579,7 +3629,7 @@ class ScannerGui:
             if stopped is not None:
                 reopened = self._open_quietly(stopped, keep_range=True)
                 if reopened is not None:
-                    self.on_roll(opened=stopped, restored=reopened)
+                    self.on_roll(opened=stopped, restored=reopened, dry=dry)
                     return
         dpi, predpi = self._dpi(), self._prescan_dpi()
         if dpi is None or predpi is None:
@@ -3688,7 +3738,8 @@ class ScannerGui:
                 # "Finish strip N": it is open now with its own settings back,
                 # and the press is asked again with them -- the question
                 # above said the window's, which are not what it would scan.
-                self.on_roll(opened=chosen.folder, restored=chosen.restored)
+                self.on_roll(opened=chosen.folder, restored=chosen.restored,
+                             dry=dry)
                 return
             if chosen is None:
                 return
@@ -4222,7 +4273,7 @@ class ScannerGui:
         return (f"{folder.name} was opened from {folder.parent}, outside this "
                 f"window's rolls ({rolls}). A roll from here goes into a "
                 "folder here, never back into it. Scan its frames from its "
-                "contact sheet (\"Scan chosen frames\"), which copies its walk "
+                f"contact sheet (\"{self.SCAN_BUTTON}\"), which copies its walk "
                 "across and skips what is done; to finish a roll that has no "
                 "walk, open the window on its own rolls folder (--rolls "
                 f"{_quoted_path(folder.parent)}).")
@@ -4835,8 +4886,8 @@ class ScannerGui:
         if not self.survey:
             messagebox.showinfo(
                 "Contact sheet",
-                "Nothing has been walked yet.\n\nTick 'dry run' and press "
-                "Scan roll. It prescans and advances only -- about "
+                f"Nothing has been walked yet.\n\n{self.WALK_HOW} It "
+                "prescans and advances only -- about "
                 f"{_duration(walk_frame_seconds())} a frame at "
                 f"{PRESCAN_LADDER[0]} dpi -- and opens the sheet when it "
                 "reaches the end of the strip.")
@@ -4863,7 +4914,7 @@ class ScannerGui:
         self._open_sheet(kept["offsets_units"], kept.get("sources"),
                          rotations=kept["rotations"], flips=kept["flips"],
                          ticks=kept["ticks"], options=kept["options"],
-                         common=kept.get("common"),
+                         common=kept.get("common"), notes=kept.get("notes"),
                          done=self._sheet_done, holds=self._holds_for_sheet())
 
     def _holds_for_sheet(self) -> dict[int, dict]:
@@ -4898,12 +4949,17 @@ class ScannerGui:
                    if self._sheet_roll is not None else None)
         # Its looks -- the strip taken again at the roll's exposure -- from
         # this session's and from the library, for this walk and no other.
-        self.sheet = _ContactSheet(self, self.survey, offsets=kept,
-                                   proposals=notes,
-                                   readings=(progress.offsets, progress.notes),
-                                   generation=progress.generation,
-                                   numbers=numbers,
-                                   looks=self._looks_now(), **cells)
+        self.sheet = self._new_sheet(self.survey, offsets=kept,
+                                     proposals=notes,
+                                     readings=(progress.offsets, progress.notes),
+                                     generation=progress.generation,
+                                     numbers=numbers,
+                                     looks=self._looks_now(), **cells)
+
+    def _new_sheet(self, frames, **cells):
+        """The sheet itself, a window of its own; `tools/strip_window.py`
+        puts one inside the main window instead."""
+        return _ContactSheet(self, frames, **cells)
 
     def _sheet_cost(self, options: dict) -> tuple[Callable[..., RollSeconds],
                                                   str | None]:
@@ -5079,6 +5135,9 @@ class ScannerGui:
         common = clean_common(raw.get("common"))
         if common:
             out["common"] = common
+        notes = clean_notes(raw.get("notes"))
+        if notes:
+            out["notes"] = notes
         return out
 
     def _store_sheet_state(self, state: dict) -> None:
@@ -6253,7 +6312,8 @@ class ScannerGui:
             # and never back into it (P18-d): said in its place.
             how = (self._foreign_said(folder) if self._outside(folder) else
                    f"{ready} -- put the strip in the way it went in before "
-                   "and press Roll, and the film is wound there first; the "
+                   f"and press {self.ROLL_BUTTON}, and the film is wound "
+                   "there first; the "
                    "frames already done are skipped.")
             reached = (f", and the strip from {place_said(strip, rest)} on "
                        "was never reached" if rest is not None else "")
@@ -6393,6 +6453,7 @@ class ScannerGui:
                              rotations=state["rotations"], flips=state["flips"],
                              ticks=state["ticks"], options=state["options"],
                              common=state.get("common"),
+                             notes=state.get("notes"),
                              done=done, holds=holds)
         else:
             self._open_sheet(out["offsets_units"], out.get("sources"),
@@ -6430,10 +6491,12 @@ class ScannerGui:
             from_rest = place_said(strip, rest)
             rest_said = (f"\n\nThe strip from {from_rest} on was never "
                          f"reached: \"first frame\" is set to {rest} and "
-                         "\"last frame\" emptied -- then press Roll for the "
-                         f"strip from {from_rest} on.")
+                         "\"last frame\" emptied -- then press "
+                         f"{self.ROLL_BUTTON} for the strip from {from_rest} "
+                         "on.")
             self._say(f"{name}: the strip from {from_rest} on was never "
-                      "reached; Roll takes it, from the first frame set")
+                      f"reached; {self.ROLL_BUTTON} takes it, from the first "
+                      "frame set")
         if quiet:
             return True
         if done and remaining:
@@ -6447,7 +6510,7 @@ class ScannerGui:
                 + (f" -- but {ticked_again_said(strip, again)}" if again
                    else "")
                 + ". Its settings are back. Put the strip in the way it went "
-                "in before and press \"Scan chosen frames\" -- the transport "
+                f"in before and press \"{self.SCAN_BUTTON}\" -- the transport "
                 "goes to each frame itself, from wherever the film is.\n\n"
                 + STRIP_NUMBERS + "\n\n"
                 # Said as the window does it: nothing calibrates by itself. A
@@ -6517,7 +6580,7 @@ class ScannerGui:
 
     def on_scan_chosen(self, numbers: tuple[int, ...], approved=(),
                        options=None, readings=None, detected=None,
-                       exposure=None) -> bool:
+                       exposure=None, frame_notes=None) -> bool:
         """Go to the first frame ticked, then scan only what was ticked.
 
         The frame numbers are places on the strip, so the roll goes to the
@@ -6560,6 +6623,9 @@ class ScannerGui:
         `approved.json` beside that position; see `_write_approved`.
         `detected` is the detector's own note per frame
         (`_ContactSheet.detected`), filed beside a position he set.
+
+        `frame_notes` is what was written about single frames, by frame
+        number: filed with that frame, after the film notes of the roll.
 
         True once the roll is handed over, and only then: the sheet closes on
         that, so a refusal or a Cancel leaves it open as it was.
@@ -6820,6 +6886,7 @@ class ScannerGui:
             # Beside its walk and its `approved.json`; see `_roll_folder`.
             out=str(folder),
             notes=self._notes(), tags=self._tags(),
+            frame_notes=tuple(sorted((frame_notes or {}).items())),
         ))
         return True
 
@@ -8323,6 +8390,13 @@ class ScannerGui:
                           if filing.shown and r.seq == filing.shown), None)
             sheet.mark_done(number, hold_of(shown) if shown is not None
                             else None)
+            if shown is not None:
+                self._frame_scanned(sheet, number, shown)
+
+    def _frame_scanned(self, sheet, number: int, result) -> None:
+        """The scan of frame ``number`` of the open sheet is filed, and is
+        ``result``. The sheet of this layout goes on showing its prescans;
+        `tools/strip_window.py`'s shows the scan in its place."""
 
     def _walk_ended(self) -> None:
         """A walk is over, finished or failed: settle what the sheet holds."""
@@ -8978,6 +9052,10 @@ class ScannerGui:
     def _visible(self) -> list:
         return [r for r in self.results if not r.hidden]
 
+    def _in_filmstrip(self) -> list:
+        """What the filmstrip draws: here, every pass that is not hidden."""
+        return self._visible()
+
     def _show(self, result) -> None:
         self.current = result
         self._full = None
@@ -9072,7 +9150,7 @@ class ScannerGui:
         self._thumbs = []
         x = 6
         here = None                          # where the selected frame ended up
-        for r in self._visible():
+        for r in self._in_filmstrip():
             if r.image is None:
                 continue
             arr = preview.render(
@@ -10547,8 +10625,10 @@ class ScannerGui:
         if sampled is None:
             self.v_readout.set("")
             return
-        x, y, values, exact = sampled
-        self.v_readout.set(pixel_readout(x, y, values, exact))
+        self.v_readout.set(self._readout_said(*sampled))
+
+    def _readout_said(self, x: int, y: int, values, exact: bool) -> str:
+        return pixel_readout(x, y, values, exact)
 
     def _pixel_at(self, sx: float, sy: float):
         """`(x, y, values, exact)` at a source coordinate, or None.
@@ -10674,8 +10754,8 @@ class ScannerGui:
             # nothing measured said "about 1 s".
             f"One command, about {MOVE_S:.0f} s.\n\nThe frame counter will "
             "not see this, so "
-            "prescan again to check it landed. If it goes the wrong way, tick "
-            "'reverse the direction' and try again.", parent=self.root,
+            "prescan again to check it landed. If it goes the wrong way, "
+            f"{self.WRONG_WAY} and try again.", parent=self.root,
         ):
             return
         self.on_nudge(1 if want > 0 else -1, units=abs(want))
@@ -11088,6 +11168,21 @@ def filed_times(progress: dict) -> dict[int, str]:
     return out
 
 
+def clean_notes(raw) -> dict[int, str]:
+    """What a stored sheet says was written about its frames, by frame
+    number (JSON gives strings back); anything else in it is left out."""
+    out: dict[int, str] = {}
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            try:
+                number = int(key)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(value, str) and value.strip():
+                out[number] = value
+    return out
+
+
 def merge_sheet(approved: dict, stored: dict | None, done=()
                 ) -> tuple[dict, int, int]:
     """What a reopened sheet comes back holding, frame by frame: the
@@ -11148,6 +11243,9 @@ def merge_sheet(approved: dict, stored: dict | None, done=()
             since += 1
     if mine.get("common"):
         state["common"] = mine["common"]
+    # What was written about a frame is on no commission's record: the sheet's.
+    if mine.get("notes"):
+        state["notes"] = mine["notes"]
     done = {int(n) for n in done}
     filed = approved.get("filed") or {}
     state["ticks"] = {
@@ -13546,9 +13644,15 @@ def step_units(choice: str) -> float:
     """
     name = str(choice).split()[0] if str(choice).strip() else ""
     param = ADJUST_PARAMS.get(name)
-    if param is None:
-        return 0.0
-    return units_for_param(param)
+    if param is not None:
+        return units_for_param(param)
+    # A distance with no name, as `tools/strip_window.py` offers: exactly
+    # "9.8 units", so a label that only leads with a number is still finest.
+    if str(choice).split()[1:] == ["units"]:
+        values = _numbers(name)
+        if values and 0 < values[0] <= MAX_TRAVEL_UNITS:
+            return values[0]
+    return 0.0
 
 
 def fine_preview(text: str) -> str:
@@ -14861,9 +14965,10 @@ class _HistogramPanel:
         self.v_source = tk.StringVar(value="nothing scanned yet")
         # One line, clipped rather than wrapped: this is a caption, and three
         # lines of it made the panel taller than the chart it describes.
-        tk.Label(self.frame, textvariable=self.v_source, background=self.BACK,
-                 foreground="#777", font=_font(9), anchor="w",
-                 width=1).pack(fill="x", padx=8, pady=(4, 0))
+        self.l_source = tk.Label(
+            self.frame, textvariable=self.v_source, background=self.BACK,
+            foreground="#777", font=_font(9), anchor="w", width=1)
+        self.l_source.pack(fill="x", padx=8, pady=(4, 0))
         self.canvas = tk.Canvas(self.frame, width=self.WIDTH, height=self.HEIGHT,
                                 background=self.BACK, highlightthickness=0)
         self.canvas.pack(padx=8, pady=(3, 0))
@@ -15217,8 +15322,10 @@ class _FrameAdjuster:
         # that no longer existed -- redrawn here as if accepted, and lost.
         self.top = tk.Toplevel(sheet.top)
         self.top.title("Frame position")
-        self.top.transient(sheet.top)
-        windowing.open_over(self.top, sheet.top, size=(self.WIDTH, self.HEIGHT))
+        # The window the sheet is in: its own, or the main one it is part of.
+        over = sheet.top.winfo_toplevel()
+        self.top.transient(over)
+        windowing.open_over(self.top, over, size=(self.WIDTH, self.HEIGHT))
         self._wrapped = windowing.Wrapped(self.top)
 
         outer = ttk.Frame(self.top, padding=10)
@@ -15415,16 +15522,8 @@ class _FrameAdjuster:
         badge, and the confirm dialog went on counting it as measured. It is
         his the moment he moves it.
         """
-        # Zero is kept, not dropped: "as walked" is his answer as much as any
-        # other, and an absent entry is where the detector's goes. Dropped,
-        # it survived only as long as this sheet did -- reopened, the detector's
-        # number came back in its place and the roll moved the frame.
-        self.sheet.offsets[self.number] = snap_offset(units)
-        self.sheet.proposals[self.number] = {"source": "operator",
-                                             "reason": "you set this one"}
+        self.sheet.put(self.number, units)
         self._refresh()
-        self.sheet._refresh_caption(self.number)
-        self.sheet._widen()
 
     def _step(self, direction: int) -> None:
         """One step. Drag is coarse; this is how a frame is landed.
@@ -16315,8 +16414,12 @@ class _ContactSheet:
                  rotations=None, flips=None,
                  done=None, ticks=None, options=None,
                  readings=None, generation=None, holds=None, numbers=None,
-                 common=None, looks=None):
+                 common=None, looks=None, notes=None):
         self.gui = gui
+        #: What was written about a frame, by frame number, filed with its
+        #: scan (`Roll.frame_notes`). This sheet has no box to write one in
+        #: and carries what another layout's has (`tools/strip_window.py`).
+        self.frame_notes: dict[int, str] = clean_notes(notes)
         #: The strip's place in its roll of strips (`session.StripPlace`),
         #: for the numbers its frames have across the roll -- what their
         #: labels and delivered files carry -- or None for a roll from
@@ -16478,7 +16581,7 @@ class _ContactSheet:
         if readings is not None:
             self.take_readings(*readings)
 
-        self.top = tk.Toplevel(gui.root)
+        self.top = self._make_top()
         # Which strip of which roll, with the numbers its frames have across
         # the roll: two numberings are on screen, and this says which one
         # the ticks use.
@@ -16489,8 +16592,6 @@ class _ContactSheet:
         # whatever theme this is running under, rather than as a white
         # rectangle on a grey sheet.
         self.MOUNT_BG = self.top.cget("background")
-        self.top.transient(gui.root)
-        windowing.open_over(self.top, gui.root, size=(_px(980), _px(720)))
         self._size = (_px(980), _px(720))
         # What wraps follows the window's width, and the window has a smallest
         # size (`_fit_window`): a sheet was made 500 x 400 and lost its Scan
@@ -16502,6 +16603,35 @@ class _ContactSheet:
 
         outer = ttk.Frame(self.top, padding=(10, 8))
         outer.pack(fill="both", expand=True)
+        self._build_head(outer)
+        self._build_grid(outer)
+        self._build_foot(outer)
+        self._build_options(outer)
+
+        # Bound after the cells exist: `_scrolls` walks the children it finds.
+        gui._scrolls(self.canvas,
+                     lambda amount, sideways: self.canvas.yview_scroll(amount, "units"),
+                     precise=lambda dx, dy: _scroll_pixels(self.canvas, dx, dy))
+        self.rebind()
+        self.canvas.focus_set()
+        self._drawn_for = (self._film(), self._infrared())
+        if self.common_on:
+            self._show_exposure()
+        self._changed()
+        self._fit_window(centre=True)
+
+    # -- its parts ---------------------------------------------------------
+
+    def _make_top(self):
+        """The window the sheet is in, over the main one."""
+        top = tk.Toplevel(self.gui.root)
+        top.transient(self.gui.root)
+        windowing.open_over(top, self.gui.root, size=(_px(980), _px(720)))
+        return top
+
+    def _build_head(self, outer) -> None:
+        """How many frames there are, and what can be done with them."""
+        gui = self.gui
         ttk.Label(outer, font=_font(12, bold=True),
                   text=f"{counted(len(self.frames), 'frame')} walked"
                   ).pack(anchor="w")
@@ -16533,6 +16663,8 @@ class _ContactSheet:
             ttk.Label(outer, foreground="#777", justify="left", wraplength=940,
                       text=said), pad=20).pack(anchor="w", pady=(0, 8))
 
+    def _build_grid(self, outer) -> None:
+        """The strip's pictures, in a grid that scrolls."""
         # Canvas-with-a-frame-inside, the same shape as the options column:
         # Tk has no scrollable frame of its own.
         host = self._host = ttk.Frame(outer)
@@ -16559,6 +16691,9 @@ class _ContactSheet:
         # window's own width).
         self._follow_grid = windowing.follow_width(self.canvas, grid)
 
+    def _build_foot(self, outer) -> None:
+        """What is chosen and what it costs, and the buttons."""
+        gui, host = self.gui, self._host
         # The footer is packed from the bottom and ahead of the body, so the
         # body is what gives way when the window is short: a footer packed
         # last was clipped off the end instead, with "Scan chosen frames"
@@ -16605,20 +16740,6 @@ class _ContactSheet:
         self.b_scan = ttk.Button(buttons, text="Scan chosen frames",
                                  command=self._scan)
         self.b_scan.pack(side="right", padx=6)
-
-        self._build_options(outer)
-
-        # Bound after the cells exist: `_scrolls` walks the children it finds.
-        gui._scrolls(self.canvas,
-                     lambda amount, sideways: self.canvas.yview_scroll(amount, "units"),
-                     precise=lambda dx, dy: _scroll_pixels(self.canvas, dx, dy))
-        self.rebind()
-        self.canvas.focus_set()
-        self._drawn_for = (self._film(), self._infrared())
-        if self.common_on:
-            self._show_exposure()
-        self._changed()
-        self._fit_window(centre=True)
 
     # -- what the roll will be scanned with --------------------------------
 
@@ -16726,9 +16847,11 @@ class _ContactSheet:
         self.l_badge = ttk.Label(self._common_row, text=contact.BETA_BADGE,
                                  foreground=BETA_INK, font=_font(11, bold=True))
         self.l_badge.pack(side="left", padx=(6, 0))
-        ttk.Label(self._common_row, foreground="#777",
-                  text="  one exposure for the whole roll, chosen here; no "
-                  "frame is metered").pack(side="left")
+        self.l_common = ttk.Label(
+            self._common_row, foreground="#777",
+            text="  one exposure for the whole roll, chosen here; no "
+            "frame is metered")
+        self.l_common.pack(side="left")
 
         panel = self.p_common = ttk.Frame(frame)
         self.l_beta = self._wrapped.add(
@@ -17489,6 +17612,13 @@ class _ContactSheet:
         Called to build a cell and again whenever one is rotated, so the two
         cannot disagree about how a cell is drawn. The photo is kept against
         the frame number because Tk drops an image nothing references.
+        """
+        photo = tk.PhotoImage(data=preview.to_ppm(self._cell_array(result)))
+        self._photos[result.number] = photo
+        return photo
+
+    def _cell_array(self, result) -> np.ndarray:
+        """`_render`'s pixels: the frame at the cell's size, its edges on it.
 
         preview.sample, not preview.fit: fit decimates by whole integers only,
         so a 428 px prescan asked to fill a 210 px cell comes back 143 px wide
@@ -17508,11 +17638,8 @@ class _ContactSheet:
                       if getattr(result, "levels", None) is not None else None))
         # The detector's edges, on the picture itself -- the only lines a cell
         # carries, so every line on the sheet is the detector's reading.
-        arr = paint_edges(arr, self.edges.get(result.number), result.rotation,
-                          result.flipped)
-        photo = tk.PhotoImage(data=preview.to_ppm(arr))
-        self._photos[result.number] = photo
-        return photo
+        return paint_edges(arr, self.edges.get(result.number), result.rotation,
+                           result.flipped)
 
     def _badge(self, mount, number: int, index: int) -> None:
         """A frame the roll scanned off its position, said on the picture's corner.
@@ -17591,6 +17718,12 @@ class _ContactSheet:
         either alone.
         """
         self._select(index)
+        self._fill_cell_menu(index)
+        self.menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _fill_cell_menu(self, index: int) -> None:
+        """Everything that can be done to one frame, on `self.menu`."""
         result = self.frames[index]
         number = result.number
         key = self.gui.accelerator
@@ -17646,8 +17779,6 @@ class _ContactSheet:
                 self.menu.add_command(
                     label="Count to the end of the strip",
                     command=lambda: self.gui.on_strip_end(None))
-        self.menu.tk_popup(event.x_root, event.y_root)
-        return "break"
 
     def _orient(self, result, degrees: int = 0, flip: bool | None = None) -> str:
         """Record one frame's new arrangement and redraw its cell.
@@ -17865,6 +17996,19 @@ class _ContactSheet:
             "DONE": self.DONE, "CHOSEN": self.CHOSEN, "WARN": self.WARN,
             "CLAMPED": self.WARN, "MARKED": MARK_INK}.get(colour, "#777"))
 
+    def put(self, number: int, units: float) -> None:
+        """Set where frame ``number`` sits, as the operator's own position
+        (`_FrameAdjuster._set`)."""
+        # Zero is kept, not dropped: "as walked" is his answer as much as any
+        # other, and an absent entry is where the detector's goes. Dropped,
+        # it survived only as long as this sheet did -- reopened, the detector's
+        # number came back in its place and the roll moved the frame.
+        self.offsets[number] = snap_offset(units)
+        self.proposals[number] = {"source": "operator",
+                                  "reason": "you set this one"}
+        self._refresh_caption(number)
+        self._widen()
+
     def adjusted(self) -> dict:
         """The positions set by hand, keyed by frame number."""
         return dict(self.offsets)
@@ -17989,6 +18133,8 @@ class _ContactSheet:
             # the state it always had.
             **({"common": self.common_state()}
                if self.common_on or self.common != contact.Common() else {}),
+            **({"notes": clean_notes(self.frame_notes)}
+               if clean_notes(self.frame_notes) else {}),
         }
 
     def _dismiss(self) -> None:
@@ -18099,8 +18245,10 @@ class _ContactSheet:
                 text=("Not what the main window is set to: "
                       + ", ".join(differ)) if differ else "")
 
-    def _scan(self) -> None:
-        picked = self.chosen()
+    def _scan(self, picked: tuple[int, ...] | None = None) -> None:
+        """Commission the ticked frames, or ``picked`` where it is given."""
+        if picked is None:
+            picked = self.chosen()
         approved = approved_from_sheet(self.frames, picked, self.offsets,
                                        self.proposals)
         # Read before the window goes: these are Tk variables that live in it,
@@ -18117,8 +18265,20 @@ class _ContactSheet:
         if not self.gui.on_scan_chosen(picked, approved, options,
                                        readings=self.proposals,
                                        detected=detected,
-                                       exposure=self.commission()):
+                                       exposure=self.commission(),
+                                       **self._notes_for(picked)):
             return
+        self._handed_over()
+
+    def _notes_for(self, picked) -> dict:
+        """What was written about each of these frames, as `on_scan_chosen`
+        takes it; nothing where nothing was."""
+        notes = {n: note for n, note in clean_notes(self.frame_notes).items()
+                 if n in picked}
+        return {"frame_notes": notes} if notes else {}
+
+    def _handed_over(self) -> None:
+        """The roll was handed over: this window has done its work."""
         if self._adjuster is not None and self._adjuster.alive():
             self._adjuster.top.destroy()
         self._dismiss()
@@ -18247,7 +18407,10 @@ def _claim_real_pixels() -> None:
             pass
 
 
-def main() -> int:
+def main(layout: type[ScannerGui] | None = None) -> int:
+    """Open the window: this file's own, or ``layout``, another arrangement
+    of the same one (`tools/strip_window.py`). Everything but the widgets'
+    places is the same either way."""
     use_utf8_stdout()
     _claim_real_pixels()
     ap = argparse.ArgumentParser(description=__doc__)
@@ -18463,10 +18626,10 @@ def main() -> int:
             libraries=libraries, cache=home / "pictures.npz")
 
     root = tk.Tk()
-    app = ScannerGui(root, session, demo=args.demo,
-                     settings_path=settings_path, look_only=args.look_only,
-                     open_roll=open_roll, logs=home / "logs",
-                     notes=lock_notes)
+    app = (layout or ScannerGui)(
+        root, session, demo=args.demo,
+        settings_path=settings_path, look_only=args.look_only,
+        open_roll=open_roll, logs=home / "logs", notes=lock_notes)
     # Tk runs the handler between events, on this thread; it only schedules
     # the orderly quit, which then waits for the scanner thread as Quit does.
     # Not the session's halt itself: run between two bytecodes of this
